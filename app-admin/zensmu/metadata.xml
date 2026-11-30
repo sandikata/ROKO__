@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<use>
+		<flag name="gui">
+			Build the graphical interface using egui
+		</flag>
+	</use>
+	<upstream>
+		<remote-id type="github">brauliobo/zensmu</remote-id>
+	</upstream>
+</pkgmetadata>
