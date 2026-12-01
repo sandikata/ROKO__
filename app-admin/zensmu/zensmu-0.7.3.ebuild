@@ -382,7 +382,7 @@ CRATES="
 	zune-jpeg@0.5.15
 "
 
-inherit cargo bash-completion-r1 desktop systemd tmpfiles xdg
+inherit cargo desktop shell-completion systemd tmpfiles xdg
 
 DESCRIPTION="AMD Ryzen SMU control and telemetry CLI, TUI and GUI"
 HOMEPAGE="https://github.com/brauliobo/zensmu"
@@ -392,7 +392,7 @@ SRC_URI="
 	${CARGO_CRATE_URIS}
 "
 
-LICENSE="MIT Apache-2.0 BSD-2 BSD Boost-1.0 CC0-1.0 ISC OFL-1.1
+LICENSE="Apache-2.0 BSD BSD-2 Boost-1.0 CC0-1.0 ISC MIT OFL-1.1
 	UbuntuFontLicense-1.0 Unicode-3.0 ZLIB"
 
 SLOT="0"
@@ -423,7 +423,7 @@ BDEPEND="
 QA_FLAGS_IGNORED="usr/bin/zensmu.*"
 
 PATCHES=(
-    "${FILESDIR}/${P}-wayland-adwaita-csd.patch"
+	"${FILESDIR}/${P}-wayland-adwaita-csd.patch"
 	"${FILESDIR}/${P}-wayland-app-id.patch"
 )
 
@@ -472,12 +472,8 @@ src_install() {
 		> "${T}/zensmu.1" || die
 
 	newbashcomp "${T}/zensmu.bash" zensmu
-
-	insinto /usr/share/zsh/site-functions
-	doins "${T}/_zensmu"
-
-	insinto /usr/share/fish/vendor_completions.d
-	doins "${T}/zensmu.fish"
+	dozshcomp "${T}/_zensmu"
+	dofishcomp "${T}/zensmu.fish"
 
 	doman "${T}/zensmu.1"
 
