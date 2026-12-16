@@ -423,8 +423,8 @@ BDEPEND="
 QA_FLAGS_IGNORED="usr/bin/zensmu.*"
 
 PATCHES=(
-	"${FILESDIR}/${P}-wayland-adwaita-csd.patch"
-	"${FILESDIR}/${P}-wayland-app-id.patch"
+	"${FILESDIR}/${PN}-wayland-adwaita-csd.patch"
+	"${FILESDIR}/${PN}-wayland-app-id.patch"
 )
 
 src_configure() {
