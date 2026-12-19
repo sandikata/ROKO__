@@ -1,14 +1,14 @@
-BDEPEND=|| ( >=dev-lang/rust-bin-1.90.0:* >=dev-lang/rust-1.90.0:* ) >=dev-vcs/git-1.8.2.1[curl] virtual/pkgconfig
+BDEPEND=dev-vcs/git || ( >=dev-lang/rust-bin-1.90.0:* >=dev-lang/rust-1.90.0:* ) virtual/pkgconfig
 DEFINED_PHASES=compile configure install setup test unpack
 DEPEND=dev-libs/protobuf dev-libs/protobuf-c
-DESCRIPTION=Xodus is an open-source reverse-engineering effort to make Xbox PC games (including GamePass) run on Linux and Mac systems.
+DESCRIPTION=Xbox PC gaming services for Linux and macOS
 EAPI=8
-HOMEPAGE=https://github.com/xodus-gaming
-INHERIT=cargo git-r3 systemd
+HOMEPAGE=https://github.com/xodus-gaming/xodus
+INHERIT=cargo systemd
 IUSE=debug
 LICENSE=GPL-3
-PROPERTIES=live
 RDEPEND=dev-libs/protobuf dev-libs/protobuf-c
 SLOT=0
-_eclasses_=toolchain-funcs	58a918e3a42d0156f010dcfd43725be5	flag-o-matic	fd3558f73f6503093adee69adf41020d	multiprocessing	45d0620f25c2f063ad6276ecd9ed9399	rust	d2da4aa614adc34eea872ca9a6173d0a	rust-toolchain	76468983281b0a7fc167ca224f84ecfd	cargo	f8a47e4ca9fbceea4d03717afac1261b	git-r3	989af4eb6ad3debdfcccb7cdedf6fd39	systemd	a964c0cbe818b5729da1dbfcee5be861
-_md5_=b2aa825c1b93c7f1513db2dd9a6e34b5
+SRC_URI=https://github.com/xodus-gaming/xodus/archive/7b236772297b3475ea4f3cb830feb5b224f3064a.tar.gz -> xodus-7b236772297b3475ea4f3cb830feb5b224f3064a.tar.gz
+_eclasses_=toolchain-funcs	58a918e3a42d0156f010dcfd43725be5	flag-o-matic	fd3558f73f6503093adee69adf41020d	multiprocessing	45d0620f25c2f063ad6276ecd9ed9399	rust	d2da4aa614adc34eea872ca9a6173d0a	rust-toolchain	76468983281b0a7fc167ca224f84ecfd	cargo	f8a47e4ca9fbceea4d03717afac1261b	systemd	a964c0cbe818b5729da1dbfcee5be861
+_md5_=81dda77028b694838f9a2c61a2d6acc3

@@ -1,0 +1,20 @@
+diff --git a/crates/xodus-service/src/connection/xml.rs b/crates/xodus-service/src/connection/xml.rs
+--- a/crates/xodus-service/src/connection/xml.rs
++++ b/crates/xodus-service/src/connection/xml.rs
+@@ -125,6 +125,15 @@
+                     Ok(payload.as_bytes().to_vec())
+                 }
+-                _ => todo!("Error handling sill sucks"),
++                ExchangeUserTokenOutcome::Issued(_) => {
++                    Err("MSA token exchange returned an unexpected SOAP response body".into())
++                }
++                ExchangeUserTokenOutcome::Fault(Some(pp)) => {
++                    let status = pp.req_status.as_deref().unwrap_or("<missing>");
++                    Err(format!("MSA token exchange SOAP fault (req_status={status})").into())
++                }
++                ExchangeUserTokenOutcome::Fault(None) => {
++                    Err("MSA token exchange returned a SOAP fault without Passport details".into())
++                }
+             }
+         }
+         _ => Err("Unimplemented".into()),

@@ -1,12 +1,14 @@
 [Unit]
 Description=Xodus Xbox Gaming Service
-#Requires=xodus.socket
-After=default.target
 
 [Service]
-ExecStart=/usr/bin/xodus-service
 Type=simple
+ExecStart=/usr/bin/xodus-service
+ExecStartPre=/bin/sh -c 'until getent ahosts login.live.com >/dev/null 2>&1; do sleep 2; done'
+TimeoutStartSec=90s
+Restart=on-failure
+RestartSec=15s
+ExecStopPost=/usr/bin/rm -f -- %t/xodus.sock
 
 [Install]
 WantedBy=default.target
-
