@@ -1,0 +1,59 @@
+--- a/src/ashyterm/ptyd/daemon.py
++++ b/src/ashyterm/ptyd/daemon.py
+@@ -96,6 +96,7 @@
+         self.title = title
+         self.created = time.time()
+         self.replay = bytearray(screen[-REPLAY_BYTES:])
++        self.initial_output: Optional[bytearray] = bytearray()
+         # Whether the screen is kept on disk, and whether it changed since.
+         self.keep_screen = False
+         self.screen_changed = False
+@@ -137,6 +138,10 @@
+         session.title = state["title"]
+         session.created = state["created"]
+         session.replay = bytearray(base64.b64decode(state["replay"]))
++        initial = state.get("initial_output")
++        session.initial_output = (
++            bytearray(base64.b64decode(initial)) if initial is not None else None
++        )
+         session.keep_screen = state.get("keep_screen", False)
+         session.screen_changed = session.keep_screen
+         session.typeahead = b""
+@@ -157,6 +162,10 @@
+         return {
+             "id": self.id, "title": self.title, "created": self.created, "size": list(self.size),
+             "pid": self.pid, "master": self.master, "replay": base64.b64encode(bytes(self.replay)).decode(),
++            "initial_output": (
++                base64.b64encode(self.initial_output).decode()
++                if self.initial_output is not None else None
++            ),
+             "keep_screen": self.keep_screen, "restored_from": self.restored_from,
+             # The upgrade execs this process, so the monotonic deadline still holds.
+             "hang_ups": self.hang_ups, "next_hang_up": self.next_hang_up,
+@@ -547,7 +547,14 @@
+             self._resize(session, client)
+         else:
+             client.outgoing += wire.frame(wire.SIZE, wire.resize_payload(*session.size))
+-        client.outgoing += wire.frame(wire.OUTPUT, NOT_REPLAYED.sub(b"", session.replay))
++        if session.initial_output is not None:
++            initial = session.initial_output
++            history = session.replay[:-len(initial)] if initial else session.replay
++            output = NOT_REPLAYED.sub(b"", history) + bytes(initial)
++            session.initial_output = None
++        else:
++            output = NOT_REPLAYED.sub(b"", session.replay)
++        client.outgoing += wire.frame(wire.OUTPUT, output)
+         if rest:
+             self._take_frames(session, client, rest)
+ 
+@@ -566,6 +573,10 @@
+             self._end(session)
+             return
+         session.remember(chunk)
++        if session.initial_output is not None:
++            session.initial_output += chunk
++            if len(session.initial_output) > REPLAY_BYTES:
++                del session.initial_output[:-REPLAY_BYTES]
+         for client in list(session.clients):
+             self._send(session, client, wire.frame(wire.OUTPUT, chunk))
+ 
