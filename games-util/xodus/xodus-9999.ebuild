@@ -16,6 +16,8 @@ S="${WORKDIR}/${PN}-${MY_COMMIT}"
 LICENSE="GPL-3"
 SLOT="0"
 KEYWORDS=""
+# cargo_live_src_unpack fetches the Git dependencies pinned in Cargo.lock.
+PROPERTIES="live"
 
 RDEPEND="
 	dev-libs/protobuf
