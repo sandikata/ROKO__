@@ -4,7 +4,7 @@ Description=Xodus Xbox Gaming Service
 [Service]
 Type=simple
 ExecStart=/usr/bin/xodus-service
-ExecStartPre=/bin/sh -c 'until getent ahosts login.live.com >/dev/null 2>&1; do sleep 2; done'
+ExecStartPre=/bin/sh -c 'until /usr/bin/busctl --user --timeout=2s get-property org.freedesktop.secrets /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked 2>/dev/null | /usr/bin/grep -qx "b false"; do sleep 2; done'
 TimeoutStartSec=90s
 Restart=on-failure
 RestartSec=15s
