@@ -10,7 +10,7 @@ HOMEPAGE="https://github.com/xodus-gaming/xodus"
 
 # Xodus revision used by the legacy Forza runtime.
 MY_COMMIT="7b236772297b3475ea4f3cb830feb5b224f3064a"
-SRC_URI="${HOMEPAGE}/archive/${MY_COMMIT}.tar.gz -> ${PN}-${MY_COMMIT}.tar.gz"
+SRC_URI="https://github.com/xodus-gaming/xodus/archive/${MY_COMMIT}.tar.gz -> ${PN}-${MY_COMMIT}.tar.gz"
 S="${WORKDIR}/${PN}-${MY_COMMIT}"
 
 LICENSE="GPL-3"
