@@ -1,0 +1,36 @@
+[device]
+pci = auto
+
+[performance]
+enabled = true
+gpu_min_clock =
+gpu_max_clock =
+gpu_states =
+vram_states =
+power_profile = 1
+power_cap =
+voltage_offset =
+disable_gfxoff = false
+
+[voltage_curve]
+2 = 1800 950
+
+[fan]
+enabled = false
+temperature_sensor = junction
+interval = 5
+change_threshold = 2
+spindown_delay = 15
+
+[fan_curve]
+30 = 20
+45 = 25
+55 = 35
+65 = 45
+75 = 55
+85 = 65
+92 = 80
+100 = 100
+
+[logging]
+level = INFO
