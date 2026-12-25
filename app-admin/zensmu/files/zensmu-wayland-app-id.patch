@@ -1,7 +1,6 @@
 --- a/crates/zensmu-gui/src/main.rs
 +++ b/crates/zensmu-gui/src/main.rs
-@@ -7,6 +7,7 @@
- fn main() -> eframe::Result<()> {
+@@ -8,5 +8,6 @@
      let options = eframe::NativeOptions {
          viewport: egui::ViewportBuilder::default()
 +            .with_app_id("zensmu-gui")

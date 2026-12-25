@@ -3,6 +3,8 @@
 
 EAPI=8
 
+RUST_MIN_VER="1.93"
+
 CRATES="
 	ab_glyph@0.2.32
 	ab_glyph_rasterizer@0.1.10
@@ -382,7 +384,7 @@ CRATES="
 	zune-jpeg@0.5.15
 "
 
-inherit cargo desktop shell-completion systemd tmpfiles xdg
+inherit cargo desktop shell-completion systemd xdg
 
 DESCRIPTION="AMD Ryzen SMU control and telemetry CLI, TUI and GUI"
 HOMEPAGE="https://github.com/brauliobo/zensmu"
@@ -400,7 +402,7 @@ KEYWORDS="~amd64"
 IUSE="+gui systemd"
 
 RDEPEND="
-	>=app-admin/ryzen_smu-0.1.5-r1
+	>=app-admin/ryzen_smu-0.4.2
 	gui? (
 		sys-auth/polkit
 		media-libs/libglvnd
@@ -444,21 +446,6 @@ src_install() {
 
 	dobin "${release_dir}/zensmu"
 
-	# Allow unprivileged access to read-only SMU telemetry.
-	if use gui; then
-		cat > "${T}/zensmu.conf" <<-EOF || die
-			z /sys/kernel/ryzen_smu_drv/codename         0444 root root -
-			z /sys/kernel/ryzen_smu_drv/drv_version      0444 root root -
-			z /sys/kernel/ryzen_smu_drv/version          0444 root root -
-			z /sys/kernel/ryzen_smu_drv/mp1_if_version   0444 root root -
-			z /sys/kernel/ryzen_smu_drv/pm_table         0444 root root -
-			z /sys/kernel/ryzen_smu_drv/pm_table_size    0444 root root -
-			z /sys/kernel/ryzen_smu_drv/pm_table_version 0444 root root -
-		EOF
-
-		dotmpfiles "${T}/zensmu.conf"
-	fi
-
 	"${release_dir}/zensmu" completions bash \
 		> "${T}/zensmu.bash" || die
 
@@ -491,7 +478,8 @@ src_install() {
 
 	if use systemd; then
 		systemd_dounit \
-			packaging/systemd/zensmu-apply.service
+			packaging/systemd/zensmu-apply.service \
+			packaging/systemd/zensmu-enforce.service
 
 		systemd_douserunit \
 			packaging/systemd/zensmu-record.service \
@@ -508,10 +496,6 @@ src_install() {
 
 pkg_postinst() {
 	xdg_pkg_postinst
-
-	if use gui; then
-		tmpfiles_process zensmu.conf
-	fi
 
 	elog "Load the ryzen_smu kernel module before using zensmu:"
 	elog "  modprobe ryzen_smu"
