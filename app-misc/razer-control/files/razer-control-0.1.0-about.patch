@@ -1,0 +1,28 @@
+diff --git a/data/io.github.roko.RazerControl.metainfo.xml b/data/io.github.roko.RazerControl.metainfo.xml
+index 1f1c2c0..b5b7797 100644
+--- a/data/io.github.roko.RazerControl.metainfo.xml
++++ b/data/io.github.roko.RazerControl.metainfo.xml
+@@ -6,7 +6,7 @@
+   <summary xml:lang="bg">Настройване на устройства с OpenRazer</summary>
+   <metadata_license>CC0-1.0</metadata_license>
+   <project_license>GPL-3.0-or-later</project_license>
+-  <developer id="io.github.roko"><name>Razer Control contributors</name></developer>
++  <developer id="io.github.roko"><name>Rosen Aleksandrov</name></developer>
+   <description>
+     <p>Manage lighting, sensitivity, polling rates and device settings through OpenRazer using a native GTK interface.</p>
+     <p>Available controls depend on the connected device and its driver. Save local profiles and apply them on demand.</p>
+diff --git a/razer_control/ui.py b/razer_control/ui.py
+index c2f80e9..835996d 100644
+--- a/razer_control/ui.py
++++ b/razer_control/ui.py
+@@ -193,7 +193,9 @@ class Window(Adw.ApplicationWindow):
+     def about(self):
+         dialog = Adw.AboutWindow(transient_for=self, modal=True, application_name=_("Razer Control"),
+                                  application_icon=APP_ID, version=VERSION,
+-                                 developer_name=_("Razer Control contributors"),
++                                 developer_name="Rosen Aleksandrov",
++                                 website="https://gitlab.com/RosenAleksandrov/razer-control",
++                                 issue_url="https://gitlab.com/RosenAleksandrov/razer-control/-/issues",
+                                  license_type=Gtk.License.GPL_3_0,
+                                  comments=_("A native GTK4/libadwaita frontend for OpenRazer."))
+         dialog.present()
