@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<!-- maintainer-needed -->
+	<longdescription lang="en">
+		A native GTK4/libadwaita desktop application for configuring
+		devices through the OpenRazer Python client.
+	</longdescription>
+	<upstream>
+		<remote-id type="gitlab">RosenAleksandrov/razer-control</remote-id>
+	</upstream>
+</pkgmetadata>
