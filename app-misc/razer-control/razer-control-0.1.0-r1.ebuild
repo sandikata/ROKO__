@@ -31,7 +31,7 @@ RDEPEND="
 BDEPEND="${PYTHON_DEPS} sys-devel/gettext"
 
 DOCS=( README.md docs/HARDWARE-TESTS.md docs/API.md )
-nPATCHES=( "${FILESDIR}/${PN}-0.1.0-about.patch" )
+PATCHES=( "${FILESDIR}/${PN}-0.1.0-about.patch" )
 
 src_configure() {
 	local emesonargs=(
