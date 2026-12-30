@@ -44,6 +44,7 @@ fi
 S=${WORKDIR}/linux-${CK_BASE}-ck${CK_REV}
 
 LICENSE="GPL-2"
+SLOT="${PV}"
 KEYWORDS="~amd64"
 IUSE="debug hardened"
 RESTRICT="mirror"
