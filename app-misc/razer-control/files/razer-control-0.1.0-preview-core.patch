@@ -1,0 +1,430 @@
+diff --git a/data/io.github.roko.RazerControl.gschema.xml b/data/io.github.roko.RazerControl.gschema.xml
+new file mode 100644
+index 0000000..cb67a16
+--- /dev/null
++++ b/data/io.github.roko.RazerControl.gschema.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<schemalist>
++  <schema id="io.github.roko.RazerControl" path="/io/github/roko/RazerControl/">
++    <key name="window-width" type="i"><range min="320" max="8192"/><default>920</default></key>
++    <key name="window-height" type="i"><range min="240" max="8192"/><default>700</default></key>
++    <key name="window-maximized" type="b"><default>false</default></key>
++    <key name="start-in-tray" type="b"><default>false</default></key>
++  </schema>
++</schemalist>
+diff --git a/meson.build b/meson.build
+index f2a1295..10f4aaf 100644
+--- a/meson.build
++++ b/meson.build
+@@ -12,2 +12,8 @@ configure_file(input: 'data/razer-control.in', output: 'razer-control',
+ install_subdir('razer_control', install_dir: app_dir, exclude_directories: ['__pycache__'])
++# Private schema: no global schema cache or additional eclass required.
++schema_compiler = find_program('glib-compile-schemas')
++custom_target('preferences-schema',
++  input: 'data/' + app_id + '.gschema.xml', output: 'gschemas.compiled',
++  command: [schema_compiler, '--strict', '--targetdir', meson.current_build_dir(), meson.current_source_dir() / 'data'],
++  install: true, install_dir: app_dir, build_by_default: true)
+ install_data('data/' + app_id + '.desktop', install_dir: get_option('datadir') / 'applications')
+@@ -17,3 +23,3 @@ install_data('data/' + app_id + '-symbolic.svg', install_dir: get_option('datadi
+ test('backend and profiles', python, args: ['-m', 'unittest', 'discover', '-s', 'tests', '-v'],
+-  workdir: meson.project_source_root(), env: ['PYTHONDONTWRITEBYTECODE=1', 'LANGUAGE=C', 'LC_ALL=C'])
++  workdir: meson.project_source_root(), env: ['PYTHONDONTWRITEBYTECODE=1', 'LANGUAGE=C', 'LC_ALL=C', 'GSETTINGS_SCHEMA_DIR=' + meson.current_build_dir()])
+ desktop_validate = find_program('desktop-file-validate', required: false)
+diff --git a/po/POTFILES b/po/POTFILES
+index 8e437a8..e032744 100644
+--- a/po/POTFILES
++++ b/po/POTFILES
+@@ -8 +8,2 @@ razer_control/quickmenu.py
+ razer_control/autostart.py
++razer_control/appearance.py
+diff --git a/po/bg.po b/po/bg.po
+index bc03f4f..66ed2a1 100644
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -493 +493,22 @@ msgid "Could not change autostart: "
+ msgstr "Неуспешна промяна на автоматичното стартиране: "
++
++msgid "Battery level unavailable"
++msgstr "Нивото на батерията е недостъпно"
++
++msgid "Battery: {level}%"
++msgstr "Батерия: {level}%"
++
++msgid "Prefer tray on normal launch"
++msgstr "Предпочитане на системната област при стартиране"
++
++msgid "Current DPI: {dpi}"
++msgstr "Текущо DPI: {dpi}"
++
++msgid "Schematic device illustration"
++msgstr "Схематична илюстрация на устройството"
++
++msgid "Open the main window"
++msgstr "Отваряне на основния прозорец"
++
++msgid "View manufacturer image (online)"
++msgstr "Изображение от производителя (онлайн)"
+diff --git a/razer_control/__main__.py b/razer_control/__main__.py
+index 29c3062..13b734a 100644
+--- a/razer_control/__main__.py
++++ b/razer_control/__main__.py
+@@ -13,3 +13,5 @@ def main():
+     parser.add_argument("--mock", action="store_true", help=_("Use simulated devices; never contacts hardware"))
+-    parser.add_argument("--tray", action="store_true", help=_("Start in the system tray"))
++    startup = parser.add_mutually_exclusive_group()
++    startup.add_argument("--window", action="store_true", help=_("Open the main window"))
++    startup.add_argument("--tray", action="store_true", help=_("Start in the system tray"))
+     parser.add_argument("--diagnose", action="store_true", help=_("Print detected capabilities, no writes"))
+@@ -27,3 +29,3 @@ def main():
+     from .ui import Application
+-    return Application(backend, args.mock, start_hidden=args.tray).run([sys.argv[0]])
++    return Application(backend, args.mock, start_hidden=args.tray, force_window=args.window).run([sys.argv[0]])
+ 
+diff --git a/razer_control/appearance.py b/razer_control/appearance.py
+new file mode 100644
+index 0000000..2fc5982
+--- /dev/null
++++ b/razer_control/appearance.py
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Original schematic illustrations; no downloaded vendor assets or network I/O."""
++from .i18n import _
++
++
++def model_art(name, kind):
++    name = ' '.join(name.casefold().split())
++    if name in ('razer huntsman v2 tkl', 'razer huntsman v2 tenkeyless'):
++        return 'huntsman-tkl'
++    if name == 'razer basilisk v3':
++        return 'basilisk-v3'
++    kind = kind.casefold()
++    if 'keyboard' in kind:
++        return 'keyboard'
++    if 'mouse' in kind:
++        return 'mouse'
++    return None
++
++
++def svg_art(model):
++    if model is None:
++        return None
++    parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="480" height="180" viewBox="0 0 480 180">']
++    def rect(x, y, w, h, color, radius=4, stroke='none'):
++        parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="{color}" stroke="{stroke}"/>')
++    if model in ('huntsman-tkl', 'keyboard'):
++        tkl = model == 'huntsman-tkl'
++        width = 374 if tkl else 442
++        left = (480-width)//2
++        rect(left, 17, width, 146, '#232930', 8, '#637282')
++        # Distinct function row, alphanumeric block, navigation cluster and arrows.
++        for i in range(12):
++            x = left+10+i*20+(i//4)*8
++            rect(x, 25, 16, 13, '#485564', 2)
++        rows = [[1]*13+[2], [1.5]+[1]*12+[1.5], [1.75]+[1]*11+[2.25], [2.25]+[1]*10+[2.75], [1.25]*3+[6.25]+[1.25]*4]
++        for r, keys in enumerate(rows):
++            x = left+10
++            for i, key in enumerate(keys):
++                w = key*21-3
++                rect(x, 46+r*21, w, 18, '#424e5b', 3)
++                rect(x+2, 60+r*21, max(2,w-4), 2, ['#42ce78','#41aadb','#9678e9'][(i+r)%3], 1)
++                x += key*21
++        nav = left+329
++        for row in range(2):
++            for i in range(3):
++                rect(nav+i*13, 47+row*18, 11, 15, '#586574', 2)
++        for i, r in ((1,0),(0,1),(1,1),(2,1)):
++            rect(nav+i*13, 117+r*18, 11, 15, '#586574',2)
++        if not tkl:
++            for r in range(5):
++                for i in range(3):
++                    rect(left+374+i*20, 46+r*21, 17, 18, '#485564',2)
++    else:
++        basilisk = model == 'basilisk-v3'
++        contour = 'M240 9 C278 9 302 34 301 78 L304 128 Q299 166 248 171 Q201 171 189 145 L168 139 Q160 130 178 107 L180 58 Q190 10 240 9Z' if basilisk else 'M240 9 C278 9 297 34 297 76 V124 Q297 170 240 170 Q183 170 183 124 V76 Q183 9 240 9Z'
++        parts.append(f'<path d="{contour}" fill="#28313a" stroke="#758493" stroke-width="2"/>')
++        parts.append('<path d="M240 10 V71 M185 71 H297" fill="none" stroke="#778492" stroke-width="2"/>')
++        rect(231, 25, 18, 30, '#101820',8,'#49d88a')
++        for y in range(30,53,5): rect(233,y,14,2,'#8596a7',1)
++        rect(231,79,18,11,'#465461',4)
++        if basilisk:
++            rect(181,83,15,28,'#465461',4)
++            rect(181,113,15,15,'#465461',4)
++            parts.append('<path d="M189 143 Q203 165 248 165 Q286 161 296 139" fill="none" stroke="#46d99a" stroke-width="4" stroke-linecap="round"/>')
++        parts.append('<circle cx="240" cy="124" r="8" fill="none" stroke="#44c8b6" stroke-width="2"/>')
++    return ''.join(parts+['</svg>'])
++
++
++def battery_label(battery):
++    if battery is None:
++        return None
++    level = battery.get('level')
++    text = _('Battery level unavailable') if level is None else _('Battery: {level}%').format(level=level)
++    if battery.get('charging') is True:
++        text += ' · ' + _('Charging')
++    return text
+diff --git a/razer_control/backend.py b/razer_control/backend.py
+index 80a74b4..3ef74ea 100644
+--- a/razer_control/backend.py
++++ b/razer_control/backend.py
+@@ -5,2 +5,4 @@ from dataclasses import dataclass, field
+ from copy import deepcopy
++from urllib.parse import urlsplit
++from .telemetry import battery_state
+ 
+@@ -40,2 +42,4 @@ class Device:
+     warnings: list = field(default_factory=list)
++    battery: dict | None = None
++    image_url: str | None = None
+ 
+@@ -145,2 +149,10 @@ def inspect_device(raw):
+             d.warnings.append(f"{key}: {exc}")
++    # Public OpenRazer model image URL, not downloaded by this application.
++    try:
++        image = str(raw.device_image)
++        parsed = urlsplit(image)
++        if parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password:
++            d.image_url = image
++    except Exception:
++        pass
+     try:
+@@ -179,7 +191,3 @@ def inspect_device(raw):
+         add("scroll_mode", {"kind": "choice", "choices": [0, 1]}, lambda: int(raw.scroll_mode))
+-    if raw.has("battery"):
+-        try:
+-            d.warnings.append(f"Battery: {int(raw.battery_level)}%")
+-        except Exception as exc:
+-            d.warnings.append(f"Battery: {exc}")
++    d.battery = battery_state(raw)
+     def lighting(zone, target, prefix, brightness_target):
+@@ -237,2 +245,3 @@ class OpenRazerBackend:
+         self.version = ""
++        self._live_devices = {}
+     def _manager(self):
+@@ -245,3 +254,31 @@ class OpenRazerBackend:
+     def list_devices(self):
+-        return [inspect_device(raw) for raw in self._manager().devices]
++        devices = self._manager().devices
++        result = [inspect_device(raw) for raw in devices]
++        self._live_devices = {str(raw.serial): raw for raw in devices}
++        return result
++
++    def read_live(self, requests, include_battery=False):
++        """Use cached public client objects; called only on the hardware worker."""
++        results = {}
++        for serial, fields, has_battery in requests:
++            raw = self._live_devices.get(serial)
++            if raw is None:
++                continue
++            update = {"values": {}}
++            for key, spec in fields.items():
++                try:
++                    if key == "dpi":
++                        value = list(map(int, raw.dpi))
++                    elif key == "dpi_stages":
++                        active, stages = raw.dpi_stages
++                        value = [int(active), [list(map(int, pair)) for pair in stages]]
++                    else:
++                        continue
++                    update["values"][key] = validate(spec, value)
++                except Exception:
++                    pass
++            if include_battery and has_battery:
++                update["battery"] = battery_state(raw)
++            results[serial] = update
++        return results
+     def apply(self, serial, changes):
+@@ -259,2 +296,3 @@ class OpenRazerBackend:
+             completed.append(key)
++        self._live_devices[serial] = raw
+         updated = inspect_device(raw)
+diff --git a/razer_control/preferences.py b/razer_control/preferences.py
+new file mode 100644
+index 0000000..efe32e5
+--- /dev/null
++++ b/razer_control/preferences.py
+@@ -0,0 +1,33 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""GSettings schema installed privately by Meson; mock is in-memory only."""
++from pathlib import Path
++from gi.repository import Gio
++from . import APP_ID
++
++
++def settings(mock=False):
++    directory = Path(__file__).resolve().parent.parent
++    parent = Gio.SettingsSchemaSource.get_default()
++    source = parent
++    if (directory / 'gschemas.compiled').is_file():
++        source = Gio.SettingsSchemaSource.new_from_directory(str(directory), parent, False)
++    schema = source.lookup(APP_ID, True) if source else None
++    if schema is None:
++        # Running directly from unbuilt source: use non-persistent defaults.
++        return None
++    return Gio.Settings.new_full(schema, Gio.memory_settings_backend_new() if mock else None, None)
++
++
++def window_size(prefs):
++    if prefs is None:
++        return 920, 700
++    return prefs.get_int('window-width'), prefs.get_int('window-height')
++
++
++def save_window(prefs, width, height, maximized):
++    if prefs is None:
++        return
++    if 320 <= width <= 8192 and 240 <= height <= 8192:
++        prefs.set_int('window-width', width)
++        prefs.set_int('window-height', height)
++    prefs.set_boolean('window-maximized', maximized)
+diff --git a/razer_control/quickmenu.py b/razer_control/quickmenu.py
+index 6e92c06..d5cfa71 100644
+--- a/razer_control/quickmenu.py
++++ b/razer_control/quickmenu.py
+@@ -8,2 +8,3 @@ from .backend import EFFECTS, validated_changes
+ from .i18n import _, effect_name
++from .appearance import battery_label
+ 
+@@ -39,2 +40,4 @@ def quick_groups(devices, profiles_by_serial, pending, busy):
+         sub = []
++        if d.battery is not None:
++            sub.append({"key": "battery", "label": battery_label(d.battery), "enabled": False})
+         if "keyswitch_optimization" in d.fields:
+diff --git a/razer_control/telemetry.py b/razer_control/telemetry.py
+new file mode 100644
+index 0000000..f73f567
+--- /dev/null
++++ b/razer_control/telemetry.py
+@@ -0,0 +1,33 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Read-only, validated live state. Never add telemetry to writable profiles."""
++from copy import deepcopy
++
++
++def battery_state(raw):
++    if not raw.has('battery'):
++        return None
++    result = {'level': None, 'charging': None}
++    try:
++        level = int(raw.battery_level)
++        if 0 <= level <= 100:
++            result['level'] = level
++    except Exception:
++        pass
++    try:
++        result['charging'] = bool(raw.is_charging)
++    except Exception:
++        pass
++    return result
++
++
++def merge_live(device, update):
++    changed = False
++    for key, value in update.get('values', {}).items():
++        if key in ('dpi', 'dpi_stages') and key in device.fields:
++            if device.values.get(key) != value:
++                device.values[key] = deepcopy(value)
++                changed = True
++    if 'battery' in update and device.battery != update['battery']:
++        device.battery = deepcopy(update['battery'])
++        changed = True
++    return changed
+diff --git a/tests/test_live.py b/tests/test_live.py
+new file mode 100644
+index 0000000..80e2969
+--- /dev/null
++++ b/tests/test_live.py
+@@ -0,0 +1,93 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++import unittest
++from xml.etree import ElementTree
++from razer_control.mock import MockBackend
++from razer_control.telemetry import merge_live
++from razer_control.appearance import model_art, svg_art, battery_label
++from razer_control.quickmenu import quick_groups
++
++class LiveTests(unittest.TestCase):
++    def setUp(self):
++        self.backend = MockBackend()
++        self.k, self.m = self.backend.list_devices()
++        self.raw = self.backend.raw_devices[1]
++    def requests(self):
++        return [(self.m.serial, {k: v for k,v in self.m.fields.items()
++                                if k in ('dpi','dpi_stages')}, self.m.battery is not None)]
++    def test_external_dpi(self):
++        self.raw.dpi = (1600, 1600)
++        self.raw.dpi_stages = (3, self.raw.dpi_stages[1])
++        new = self.backend.read_live(self.requests())[self.m.serial]
++        self.assertTrue(merge_live(self.m, new))
++        self.assertEqual(self.m.values['dpi'], [1600,1600])
++        self.assertEqual(self.m.values['dpi_stages'][0],3)
++        self.assertFalse(merge_live(self.m, new))
++        self.assertEqual(self.raw.fx.calls, [])
++        groups = quick_groups([self.m], {}, {}, False)
++        stages = next(g for g in groups[0]['children'] if g['key']=='dpi-stages')
++        self.assertTrue(stages['children'][2]['checked'])
++    def test_bad_readback(self):
++        self.raw.dpi = (99999,0)
++        new = self.backend.read_live(self.requests())[self.m.serial]
++        self.assertNotIn('dpi',new['values'])
++        self.assertFalse(merge_live(self.m,new))
++    def test_wired_battery_absent(self):
++        self.assertIsNone(self.k.battery)
++        self.assertIsNone(self.m.battery)
++    def test_wireless_battery_is_readonly(self):
++        self.raw.capabilities.add('battery')
++        self.raw.battery_level = 47
++        self.raw.is_charging = True
++        self.m = self.backend.list_devices()[1]
++        self.assertEqual(self.m.battery, {'level':47,'charging':True})
++        self.assertNotIn('battery',self.m.fields)
++        self.assertNotIn('battery',self.m.values)
++        self.raw.battery_level = 52
++        self.raw.is_charging = False
++        self.assertTrue(merge_live(self.m,self.backend.read_live(self.requests(),True)[self.m.serial]))
++        self.assertEqual(self.m.battery, {'level':52,'charging':False})
++        menu = quick_groups([self.m], {}, {}, False)[0]['children']
++        battery = next(row for row in menu if row['key']=='battery')
++        self.assertFalse(battery['enabled'])
++        self.assertNotIn('intent',battery)
++    def test_invalid_battery(self):
++        self.raw.capabilities.add('battery')
++        self.raw.battery_level = -1
++        self.m = self.backend.list_devices()[1]
++        self.assertIsNone(self.m.battery['level'])
++        self.assertIsNone(self.m.battery['charging'])
++        self.assertTrue(battery_label(self.m.battery))
++    def test_image_metadata_only(self):
++        self.raw.device_image = "https://example.invalid/mouse.png"
++        self.assertEqual(self.backend.list_devices()[1].image_url,self.raw.device_image)
++        self.raw.device_image = "file:///etc/passwd"
++        self.assertIsNone(self.backend.list_devices()[1].image_url)
++    def test_original_art(self):
++        self.assertEqual(model_art(self.k.name,self.k.kind),'huntsman-tkl')
++        self.assertEqual(model_art(self.m.name,self.m.kind),'basilisk-v3')
++        self.assertEqual(model_art('unknown','keyboard'),'keyboard')
++        self.assertEqual(model_art('unknown','mouse'),'mouse')
++        self.assertIsNone(model_art('unknown','headset'))
++        for model in ('huntsman-tkl','basilisk-v3','keyboard','mouse'):
++            self.assertTrue(ElementTree.fromstring(svg_art(model)).tag.endswith('svg'))
++
++try:
++    from razer_control.preferences import settings, window_size, save_window
++    HAVE_GI = True
++except ImportError:
++    HAVE_GI = False
++
++@unittest.skipUnless(HAVE_GI, 'requires Gio')
++class PreferenceTests(unittest.TestCase):
++    def test_geometry_and_isolation(self):
++        prefs = settings(True)
++        if prefs is None:
++            self.skipTest('compile schema first or use meson test')
++        self.assertEqual(window_size(prefs),(920,700))
++        save_window(prefs, 1111, 777, True)
++        self.assertEqual(window_size(prefs),(1111,777))
++        self.assertTrue(prefs.get_boolean('window-maximized'))
++        save_window(prefs, -1, 99999, False)
++        self.assertEqual(window_size(prefs),(1111,777))
++        self.assertTrue(prefs.set_boolean('start-in-tray',True))
++        self.assertFalse(settings(True).get_boolean('start-in-tray'))
