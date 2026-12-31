@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<!-- maintainer-needed: replace with your public maintainer address -->
+	<longdescription lang="en">
+		A native GTK4 and libadwaita control panel for Sound Blaster
+		Audigy cards with hardware ALSA mixer controls and PipeWire-Pulse
+		device and stream routing.
+	</longdescription>
+	<upstream>
+		<remote-id type="gitlab">RosenAleksandrov/audigy-control</remote-id>
+		<bugs-to>https://gitlab.com/RosenAleksandrov/audigy-control/-/issues</bugs-to>
+	</upstream>
+</pkgmetadata>
