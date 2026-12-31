@@ -1,4 +1,4 @@
-# Copyright 2026 Razer Control contributors
+# Copyright 2027 Razer Control contributors
 # Distributed under the terms of the GNU General Public License v2
 
 EAPI=8
@@ -10,7 +10,6 @@ inherit meson python-single-r1 xdg
 DESCRIPTION="Native GTK4/libadwaita control panel for OpenRazer devices"
 HOMEPAGE="https://gitlab.com/RosenAleksandrov/razer-control"
 SRC_URI="https://gitlab.com/RosenAleksandrov/razer-control/-/archive/v${PV}/${PN}-v${PV}.tar.bz2 -> ${P}.tar.bz2"
-
 S="${WORKDIR}/${PN}-v${PV}"
 
 LICENSE="GPL-3+"
@@ -22,16 +21,15 @@ RDEPEND="
 	${PYTHON_DEPS}
 	>=gui-libs/gtk-4.10:4[introspection]
 	>=gui-libs/libadwaita-1.4:1[introspection]
+	x11-libs/gdk-pixbuf:2[introspection]
 	$(python_gen_cond_dep '
 		dev-python/pygobject:3[${PYTHON_USEDEP}]
 		>=sys-apps/openrazer-3.12.5[client,daemon,${PYTHON_USEDEP}]
 	')
 "
+BDEPEND="${PYTHON_DEPS} dev-libs/glib:2 sys-devel/gettext"
 
-BDEPEND="${PYTHON_DEPS} sys-devel/gettext"
-
-DOCS=( README.md docs/HARDWARE-TESTS.md docs/API.md )
-PATCHES=( "${FILESDIR}/${PN}-0.1.0-about.patch" )
+DOCS=( README.md CHANGELOG.md NIXOS.md docs/HARDWARE-TESTS.md docs/API.md )
 
 src_configure() {
 	local emesonargs=(
