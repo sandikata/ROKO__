@@ -40,6 +40,13 @@ BDEPEND="
 
 DOCS=( README.md CHANGELOG.md VALIDATION.md )
 
+PATCHES=(
+	"${FILESDIR}/${P}-tray-hotkeys.patch"
+	"${FILESDIR}/${P}-pipewire-null-labels.patch"
+	"${FILESDIR}/${P}-global-shortcut-editor.patch"
+	"${FILESDIR}/${P}-pipewire-port-labels.patch"
+)
+
 src_configure() {
 	local emesonargs=(
 		-Dpython_exec="${PYTHON}"

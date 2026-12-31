@@ -1,0 +1,484 @@
+--- a/audigy_control/__main__.py
++++ b/audigy_control/__main__.py
+@@ -3,7 +3,7 @@
+ import sys
+ from . import __version__
+ from .backend import Alsa, MockBackend, AlsaBackend, MixerError
+-from .model import OUTPUTS, SWITCH, VOLUME
++from .model import OUTPUTS, SWITCH, VOLUME, OutputPolicy
+ from .system_audio import PulseBackend, MockPulseBackend, AudioError
+ 
+ def main():
+@@ -12,8 +12,14 @@
+     parser.add_argument("--mock", action="store_true", help="use simulated controls")
+     tray_args = parser.add_mutually_exclusive_group()
+     tray_args.add_argument("--tray", action="store_true", help="start minimized to tray when a host is available")
++    tray_args.add_argument("--show", action="store_true", help="open the window immediately")
+     tray_args.add_argument("--no-tray", action="store_true", help="disable tray icon and background operation")
+     parser.add_argument("--card", help="Audigy ALSA ID or card number (e.g. Audigy2)")
++    output_args = parser.add_mutually_exclusive_group()
++    output_args.add_argument("--output", choices=("speakers", "headphones", "mute", "toggle"),
++                             help="change the hardware output mode and exit")
++    output_args.add_argument("--toggle-output", action="store_const", const="toggle",
++                             dest="output", help="switch between speakers and headphones and exit")
+     parser.add_argument("--list", action="store_true", help="list accessible Audigy cards")
+     parser.add_argument("--system-status", action="store_true", help="list audio server devices and streams")
+     parser.add_argument("--status", action="store_true", help="read output controls and exit")
+@@ -21,6 +27,21 @@
+     args = parser.parse_args()
+     if args.smoke_test and not args.mock:
+         parser.error("--smoke-test requires --mock")
++    if args.output:
++        if args.list or args.status or args.system_status or args.smoke_test:
++            parser.error("--output cannot be combined with status or smoke-test commands")
++        backend = None
++        try:
++            backend = MockBackend() if args.mock else AlsaBackend(args.card)
++            mode = OutputPolicy(backend).set_output(args.output)
++            print(f"{backend.device}: {mode}")
++            return 0
++        except MixerError as exc:
++            print(exc, file=sys.stderr)
++            return 1
++        finally:
++            if backend is not None:
++                backend.close()
+     if args.system_status:
+         try:
+             snapshot = (MockPulseBackend() if args.mock else PulseBackend()).snapshot()
+--- a/audigy_control/model.py
++++ b/audigy_control/model.py
+@@ -42,6 +42,18 @@
+                     if actual.values != (value,):
+                         raise MixerError(f"{state.name}: hardware did not accept value")
+ 
++    def set_output(self, mode):
++        modes = {"speakers": (False, True), "headphones": (True, False),
++                 "mute": (False, False)}
++        if mode == "toggle":
++            current = tuple(bool(self._switch(output).values[0]) for output in OUTPUTS)
++            # If both or neither is enabled, select headphones first.
++            mode = "speakers" if current == (True, False) else "headphones"
++        if mode not in modes:
++            raise MixerError("Unknown output mode")
++        self.set_mode(*modes[mode])
++        return mode
++
+     def set_enabled(self, output, enabled, exclusive=False):
+         if output not in OUTPUTS:
+             raise MixerError("Unknown output")
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -18,6 +18,7 @@
+ from .tray_model import TrayState, stepped_volume
+ from .geometry import Geometry, GeometryStore, sanitize
+ from .icons import icon_root, icon_file
++from .autostart import autostart_enabled, set_autostart
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -267,6 +268,7 @@
+         refresh.connect("clicked", lambda *_: self.reload())
+         header.pack_start(refresh)
+         menu = Gio.Menu()
++        menu.append(_("Start in tray at login"), "app.start-on-login")
+         menu.append(_("Keep running in tray"), "app.keep-in-tray")
+         menu.append(_("About Audigy Control"), "app.about")
+         menu.append(_("Quit"), "app.quit")
+@@ -594,12 +596,18 @@
+         self.window = None
+         self.tray = None
+         self.quitting = False
+-        self.keep_in_tray = False
++        self.keep_in_tray = True
+         self.pending_hide = False
++        self.startup_timer = 0
+         self.keep_action = Gio.SimpleAction.new_stateful(
+-            "keep-in-tray", None, GLib.Variant("b", False))
++            "keep-in-tray", None, GLib.Variant("b", True))
+         self.keep_action.connect("change-state", self.keep_changed)
+         self.add_action(self.keep_action)
++        self.autostart_action = Gio.SimpleAction.new_stateful(
++            "start-on-login", None, GLib.Variant("b", not args.mock and autostart_enabled()))
++        self.autostart_action.connect("change-state", self.autostart_changed)
++        self.autostart_action.set_enabled(not args.mock and not args.no_tray)
++        self.add_action(self.autostart_action)
+         quit_action = Gio.SimpleAction.new("quit", None)
+         quit_action.connect("activate", lambda *_: self.quit_app())
+         self.add_action(quit_action)
+@@ -610,7 +618,6 @@
+ 
+     def do_activate(self):
+         if self.window is not None:
+-            self.pending_hide = False
+             self.show_window()
+             return
+         root = icon_root()
+@@ -622,18 +629,25 @@
+         window = Window(self, self.args)
+         self.window = window
+         settings = window.settings
+-        saved = bool(settings and settings.get_property("settings-schema").has_key("keep-in-tray")
+-                     and settings.get_boolean("keep-in-tray"))
++        saved = True
++        if settings and settings.get_property("settings-schema").has_key("keep-in-tray"):
++            saved = settings.get_boolean("keep-in-tray")
+         self.keep_in_tray = (self.args.tray or saved) and not self.args.no_tray
+         self.keep_action.set_state(GLib.Variant("b", self.keep_in_tray))
+         self.keep_action.set_enabled(not self.args.no_tray and not self.args.smoke_test)
+-        self.pending_hide = self.args.tray and not self.args.smoke_test
+-        window.present()
++        # Default terminal launch is minimized; the desktop launcher passes --show.
++        self.pending_hide = not self.args.smoke_test and (
++            self.args.tray or not (self.args.show or self.args.no_tray or self.args.mock))
++        if not self.pending_hide:
++            window.present()
+         if not self.args.no_tray and not self.args.smoke_test:
+             self.tray = Tray(self.tray_action, self.show_window, self.tray_availability)
+             self.refresh_tray()
+             if self.pending_hide:
+-                GLib.timeout_add(3500, self.startup_fallback)
++                if self.tray.closed:
++                    self.startup_fallback()
++                else:
++                    self.startup_timer = GLib.timeout_add(8000, self.startup_fallback)
+         if self.args.smoke_test:
+             def smoke():
+                 # Exercise widgets and policy without actual hardware.
+@@ -667,9 +681,11 @@
+             GLib.timeout_add(350, smoke)
+ 
+     def startup_fallback(self):
++        self.startup_timer = 0
+         if self.pending_hide:
+             self.pending_hide = False
+             if self.window:
++                self.show_window()
+                 self.window.overlay.add_toast(Adw.Toast.new(
+                     _("No tray host detected; keeping the window open")))
+         return GLib.SOURCE_REMOVE
+@@ -678,7 +694,7 @@
+         if not self.window or self.quitting:
+             return
+         if ready and self.pending_hide:
+-            self.pending_hide = False
++            self.cancel_startup_hide()
+             if self.window.system_pages:
+                 self.window.system_pages.stop_meter()
+             self.window.hide()
+@@ -686,17 +702,34 @@
+             # A tray host may disappear when the desktop extension is disabled.
+             self.show_window()
+ 
++    def cancel_startup_hide(self):
++        self.pending_hide = False
++        if self.startup_timer:
++            GLib.source_remove(self.startup_timer)
++            self.startup_timer = 0
++
+     def show_window(self, page=None):
+         window = self.window
+         if window is None or self.quitting:
+             return
+-        self.pending_hide = False
++        self.cancel_startup_hide()
+         if page and window.stack.get_child_by_name(page):
+             window.stack.set_visible_child_name(page)
+         window.present()
+         window.refresh()
+         if window.system_pages:
+             window.system_pages.page_changed()
++
++    def autostart_changed(self, action, state):
++        if self.args.mock or self.args.no_tray:
++            return
++        try:
++            set_autostart(state.get_boolean())
++        except OSError as error:
++            if self.window:
++                self.show_window()
++                self.window.overlay.add_toast(Adw.Toast.new(str(error)))
++        action.set_state(GLib.Variant("b", autostart_enabled()))
+ 
+     def keep_changed(self, action, state):
+         self.keep_in_tray = state.get_boolean()
+@@ -764,11 +797,13 @@
+ 
+     def quit_app(self):
+         self.quitting = True
++        self.cancel_startup_hide()
+         if self.window:
+             self.window.close()
+         self.quit()
+ 
+     def do_shutdown(self):
++        self.cancel_startup_hide()
+         if self.tray:
+             self.tray.close()
+             self.tray = None
+--- /dev/null
++++ b/audigy_control/autostart.py
+@@ -0,0 +1,46 @@
++"""Opt-in, per-user XDG session autostart; never modify a system desktop entry."""
++from pathlib import Path
++import os
++
++from . import APP_ID
++
++ENTRY = """[Desktop Entry]
++Type=Application
++Name=Audigy Control
++Exec=audigy-control --tray
++Icon=io.github.roko.AudigyControl
++Terminal=false
++StartupNotify=false
++X-Audigy-Control-Managed=true
++"""
++
++
++def autostart_path():
++    root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
++    if not root.is_absolute():
++        root = Path.home() / ".config"
++    return root / "autostart" / (APP_ID + ".Tray.desktop")
++
++
++def autostart_enabled(path=None):
++    path = Path(path) if path is not None else autostart_path()
++    try:
++        # Only the entry written by this application is managed here.
++        return path.read_text(encoding="utf-8") == ENTRY
++    except (OSError, UnicodeError):
++        return False
++
++
++def set_autostart(enabled, path=None):
++    path = Path(path) if path is not None else autostart_path()
++    if path.is_symlink():
++        raise OSError("Refusing to modify a symbolic-link autostart entry")
++    if path.exists():
++        if not autostart_enabled(path):
++            raise OSError("An unmanaged autostart entry already exists")
++        if not enabled:
++            path.unlink()
++    elif enabled:
++        path.parent.mkdir(parents=True, exist_ok=True)
++        with path.open("x", encoding="utf-8") as file:
++            file.write(ENTRY)
+--- a/data/io.github.roko.AudigyControl.gschema.xml
++++ b/data/io.github.roko.AudigyControl.gschema.xml
+@@ -6,7 +6,7 @@
+       <summary>Mute the other output when enabling an output manually</summary>
+     </key>
+     <key name="keep-in-tray" type="b">
+-      <default>false</default>
++      <default>true</default>
+       <summary>Keep Audigy Control running in the tray after closing its window</summary>
+     </key>
+     <key name="window-width" type="i">
+--- a/data/io.github.roko.AudigyControl.desktop
++++ b/data/io.github.roko.AudigyControl.desktop
+@@ -2,7 +2,7 @@
+ Name=Audigy Control
+ Comment=Hardware and system audio mixer for Creative Sound Blaster Audigy
+ Comment[bg]=Хардуерен и системен аудио миксер за Creative Sound Blaster Audigy
+-Exec=audigy-control
++Exec=audigy-control --show
+ Icon=io.github.roko.AudigyControl
+ Terminal=false
+ Type=Application
+--- a/meson.build
++++ b/meson.build
+@@ -15,6 +15,7 @@
+   'audigy_control/tray.py',
+   'audigy_control/tray_model.py',
+   'audigy_control/geometry.py',
++  'audigy_control/autostart.py',
+   'audigy_control/icons.py',
+   subdir: 'audigy_control',
+ )
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -441,3 +441,6 @@
+ 
+ msgid "The analog outputs share one I2S control. Enabled means the output is unmuted; the driver does not expose a physical jack sensor or per-connector signal activity."
+ msgstr "Аналоговите изходи споделят един I2S контрол. Разрешен означава, че изходът не е заглушен; драйверът не предоставя сензор за физически жак или информация за сигнал по отделен конектор."
++
++msgid "Start in tray at login"
++msgstr "Стартиране в трея при вход"
+--- a/README.md
++++ b/README.md
+@@ -143,7 +143,7 @@
+ physical Audigy P17V gates may still carry **the same PCM stream**. No separate
+ analog/optical sinks are invented. Per-physical-output independent PCM
+ routing, jack detection, native PipeWire graph editing, hardware multiband
+-EQ, autostart/service and actual dB calibration are not implemented. This is a
++EQ, a system daemon and actual dB calibration are not implemented. This is a
+ foundation for a pwvucontrol replacement, not full feature parity.
+ 
+ ## Additional system validation on Gentoo
+@@ -194,7 +194,7 @@
+ - Analog and optical current L/R percentages, independently adjust each pair
+   by ±5% of the raw hardware range. Shift both channels together; their
+   existing difference is preserved even at the range limits.
+-- Keep running in tray (off by default; saved by GSettings when installed)
++- Keep running in tray (on by default; saved by GSettings when installed)
+ - Quit (always terminates the application; Ctrl+Q also quits)
+ 
+ `--tray` enables close-to-tray for this session and hides the window once a
+@@ -203,8 +203,30 @@
+ the app window-only, regardless of the saved preference. When hidden, the
+ program reads the hardware output state but does not refresh the PipeWire
+ pages or keep audio meters running. Starting the app does not set levels.
+-There is no autostart entry by default. Launching the installed application
+-normally again should present the existing window.
++Enable **Start in tray at login** in the application menu to install a
++per-user XDG autostart entry. It can be disabled again from the same menu.
++The first plain command-line launch starts in the tray; use `--show` to
++open the window immediately (the desktop launcher does this). A second
++normal launch presents the existing window. No system-wide autostart is installed.
++
++### Global keyboard shortcuts
++
++Run these commands as the desktop user (they only change ALSA output
++switches, not hardware volume or PipeWire routing):
++
++```sh
++audigy-control --toggle-output
++audigy-control --output speakers
++audigy-control --output headphones
++audigy-control --output mute
++```
++
++Set custom shortcuts in GNOME Settings → Keyboard → View and Customize
++Shortcuts → Custom Shortcuts (or use your desktop's shortcut settings).
++For example, Super+Alt+A can toggle the outputs. A toggle from both or
++mute selects headphones first. Specify `--card Audigy2` if needed. The
++tray and window reflect externally changed controls on their next refresh.
++No GUI, tray host or running application is required to use these commands.
+ 
+ GNOME check (run as the desktop user):
+ ```fish
+--- /dev/null
++++ b/tests/test_hotkeys.py
+@@ -0,0 +1,72 @@
++import contextlib
++import io
++import sys
++import unittest
++from unittest.mock import patch
++
++from audigy_control.__main__ import main
++from audigy_control.backend import MixerError, MockBackend
++from audigy_control.model import I2S, SPDIF, SWITCH, VOLUME, OutputPolicy
++
++
++class OutputCommandTests(unittest.TestCase):
++    def test_toggle_every_state(self):
++        for state, expected in (((False, True), "headphones"),
++                                ((True, False), "speakers"),
++                                ((True, True), "headphones"),
++                                ((False, False), "headphones")):
++            with self.subTest(state=state):
++                backend = MockBackend()
++                policy = OutputPolicy(backend)
++                policy.set_mode(*state)
++                backend.write(I2S + VOLUME, (158, 177))
++                backend.write(SPDIF + VOLUME, (181, 190))
++                backend.writes.clear()
++                self.assertEqual(policy.set_output("toggle"), expected)
++                self.assertEqual(backend.read(I2S + SWITCH).values,
++                                 (int(expected == "headphones"),))
++                self.assertEqual(backend.read(SPDIF + SWITCH).values,
++                                 (int(expected == "speakers"),))
++                self.assertEqual(backend.read(I2S + VOLUME).values, (158, 177))
++                self.assertEqual(backend.read(SPDIF + VOLUME).values, (181, 190))
++                self.assertTrue(all(name.endswith(SWITCH) for name, _ in backend.writes))
++
++    def test_toggle_missing_control_fails_without_writes(self):
++        backend = MockBackend()
++        del backend.controls[I2S + SWITCH]
++        with self.assertRaises(MixerError):
++            OutputPolicy(backend).set_output("toggle")
++        self.assertEqual(backend.writes, [])
++
++    def test_cli_headless_and_closes_backend(self):
++        backend = MockBackend()
++        with patch("audigy_control.__main__.MockBackend", return_value=backend), \
++                patch.object(backend, "close") as close, \
++                patch.object(sys, "argv", ["audigy-control", "--mock", "--toggle-output"]), \
++                contextlib.redirect_stdout(io.StringIO()) as out, \
++                patch.dict(sys.modules, {"audigy_control.ui": None}):
++            self.assertEqual(main(), 0)
++            close.assert_called_once()
++            self.assertIn("headphones", out.getvalue())
++        self.assertEqual(backend.read(I2S + SWITCH).values, (1,))
++        self.assertEqual(backend.read(SPDIF + SWITCH).values, (0,))
++
++    def test_cli_rejects_combined_status_and_write(self):
++        with patch.object(sys, "argv", ["audigy-control", "--mock", "--output", "mute", "--status"]), \
++                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
++            main()
++        self.assertEqual(exc.exception.code, 2)
++
++    def test_cli_explicit_modes(self):
++        for mode, expected in (("speakers", (0, 1)), ("headphones", (1, 0)), ("mute", (0, 0))):
++            backend = MockBackend()
++            with patch("audigy_control.__main__.MockBackend", return_value=backend), \
++                    patch.object(sys, "argv", ["audigy-control", "--mock", "--output", mode]), \
++                    contextlib.redirect_stdout(io.StringIO()):
++                self.assertEqual(main(), 0)
++            self.assertEqual(tuple(backend.read(output + SWITCH).values[0]
++                                   for output in (I2S, SPDIF)), expected)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/tests/test_autostart.py
+@@ -0,0 +1,45 @@
++import os
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from audigy_control.autostart import autostart_enabled, autostart_path, set_autostart
++
++
++class AutostartTests(unittest.TestCase):
++    def test_opt_in_and_disable(self):
++        with tempfile.TemporaryDirectory() as root:
++            with patch.dict(os.environ, {"XDG_CONFIG_HOME": root}):
++                path = autostart_path()
++                self.assertFalse(autostart_enabled())
++                set_autostart(True)
++                self.assertTrue(autostart_enabled())
++                self.assertIn("Exec=audigy-control --tray", path.read_text())
++                set_autostart(True)
++                set_autostart(False)
++                self.assertFalse(path.exists())
++                set_autostart(False)
++
++    def test_never_overwrite_unmanaged_file(self):
++        with tempfile.TemporaryDirectory() as root:
++            path = Path(root) / "external.desktop"
++            path.write_text("external")
++            for enabled in (True, False):
++                with self.assertRaises(OSError):
++                    set_autostart(enabled, path)
++                self.assertEqual(path.read_text(), "external")
++
++    def test_never_follow_symlink(self):
++        with tempfile.TemporaryDirectory() as root:
++            target = Path(root) / "external.desktop"
++            target.write_text("external")
++            link = Path(root) / "link.desktop"
++            link.symlink_to(target)
++            with self.assertRaises(OSError):
++                set_autostart(True, link)
++            self.assertEqual(target.read_text(), "external")
++
++
++if __name__ == "__main__":
++    unittest.main()

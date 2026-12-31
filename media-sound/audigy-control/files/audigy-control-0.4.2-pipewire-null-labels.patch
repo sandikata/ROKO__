@@ -1,0 +1,117 @@
+--- a/audigy_control/system_audio.py
++++ b/audigy_control/system_audio.py
+@@ -72,13 +72,50 @@
+         return self.kind in ("sink-input", "source-output")
+ 
+ 
++def display_text(*values):
++    """pactl may return a literal "(null)" rather than JSON null."""
++    for value in values:
++        if isinstance(value, str):
++            value = value.strip()
++            if value and value.casefold() not in ("(null)", "null"):
++                return value
++    return ""
++
++
++def endpoint_title(kind, raw, props, name, app, media, idx):
++    description = display_text(raw.get("description"))
++    if description:
++        return description
++    if kind in ("sink-input", "source-output"):
++        return display_text(app, media, name) or f"#{idx}"
++
++    description = display_text(props.get("node.description"))
++    if description:
++        return description
++    device = display_text(props.get("device.description"), props.get("alsa.card_name"),
++                          props.get("device.product.name"))
++    if device:
++        profile = display_text(props.get("device.profile.description"))
++        if not profile:
++            # Use only recognized profile suffixes, never guess a device model.
++            suffix = name.removesuffix(".monitor").rsplit(".", 1)[-1]
++            profile = {"iec958-stereo": "Digital Stereo (IEC958)",
++                       "analog-stereo": "Analog Stereo"}.get(suffix, "")
++        if profile and profile.casefold() not in device.casefold():
++            device = f"{device} — {profile}"
++        if kind == "source" and name.endswith(".monitor"):
++            device += " (monitor)"
++        return device
++    return display_text(props.get("node.nick"), name) or f"#{idx}"
++
++
+ def parse_endpoint(kind, raw):
+     props = raw.get("properties") or {}
+     idx = int(raw["index"])
+     name = str(raw.get("name") or "")
+-    app = str(props.get("application.name") or "")
+-    media = str(props.get("media.name") or "")
+-    title = str(raw.get("description") or app or media or name or f"#{idx}")
++    app = display_text(props.get("application.name"))
++    media = display_text(props.get("media.name"))
++    title = endpoint_title(kind, raw, props, name, app, media, idx)
+     stream = kind in ("sink-input", "source-output")
+     if stream:
+         state = "CORKED" if raw.get("corked") else "ACTIVE"
+--- a/tests/test_system_audio.py
++++ b/tests/test_system_audio.py
+@@ -59,6 +59,58 @@
+         self.assertEqual(s.of("card")[0].profiles, {"off": "Off"})
+         self.assertTrue(all("list" in c or "info" in c for c in self.runner.commands))
+ 
++    def test_null_audigy_description(self):
++        # Actual sink metadata observed on SB1550, with its PCM route unchanged.
++        name = "alsa_output.pci-0000_2a_00.0.iec958-stereo"
++        device = "CA0108/CA10300 [Sound Blaster Audigy Series] (SB1550 Audigy 5/Rx)"
++        raw = dict(SINK, index=80, name=name,
++                   properties={"device.description": device, "object.serial": "80"})
++        for missing in (None, "(null)", " (NULL) ", "", "null"):
++            with self.subTest(description=missing):
++                obj = parse_endpoint("sink", dict(raw, description=missing))
++                self.assertEqual(obj.title, device + " — Digital Stereo (IEC958)")
++                self.assertEqual(obj.index, 80)
++                self.assertEqual(obj.name, name)
++        self.runner.groups["sinks"] = [dict(raw, description="(null)")]
++        self.runner.groups["sink-inputs"] = [dict(STREAM, sink=80)]
++        snapshot = self.backend.snapshot()
++        sink = snapshot.of("sink")[0]
++        stream = snapshot.of("sink-input")[0]
++        self.assertEqual(stream.target, sink.index)
++        self.backend.apply(stream.key, "move", sink.key)
++        self.assertEqual(self.runner.commands[-1][-1], name)
++
++    def test_null_source_description(self):
++        raw = {"index": 83, "name": "alsa_input.usb-camera.analog-stereo",
++               "description": "(null)",
++               "properties": {"device.description": "Creative Live! Cam Sync V3"}}
++        obj = parse_endpoint("source", raw)
++        self.assertEqual(obj.title, "Creative Live! Cam Sync V3 — Analog Stereo")
++
++    def test_keep_valid_description(self):
++        raw = dict(SINK, properties={"device.description": "Other title"})
++        self.assertEqual(parse_endpoint("sink", raw).title, "Audigy RX")
++
++    def test_fallback_node_and_profile(self):
++        raw = dict(SINK, description="(null)",
++                   properties={"node.description": "Friendly node", "device.description": "Card"})
++        self.assertEqual(parse_endpoint("sink", raw).title, "Friendly node")
++        raw["properties"] = {"device.description": "Card", "device.profile.description": "Pro Audio"}
++        self.assertEqual(parse_endpoint("sink", raw).title, "Card — Pro Audio")
++
++    def test_fallback_monitor_and_name(self):
++        raw = dict(SOURCE, description="(null)", properties={"device.description": "Audigy"})
++        self.assertEqual(parse_endpoint("source", raw).title, "Audigy (monitor)")
++        raw["properties"] = {"device.description": "(null)", "node.nick": "(null)"}
++        self.assertEqual(parse_endpoint("source", raw).title, SOURCE["name"])
++        self.assertEqual(parse_endpoint("card", {"index": 5, "description": "(null)"}).title, "#5")
++
++    def test_null_stream_description(self):
++        raw = dict(STREAM, description="(null)")
++        self.assertEqual(parse_endpoint("sink-input", raw).title, "Player")
++        raw["properties"] = {"application.name": "(null)", "media.name": "Music"}
++        self.assertEqual(parse_endpoint("sink-input", raw).title, "Music")
++
+     def test_set_volume_preserves_balance(self):
+         key = self.backend.snapshot().of("sink")[0].key
+         self.backend.apply(key, "volume", 50)

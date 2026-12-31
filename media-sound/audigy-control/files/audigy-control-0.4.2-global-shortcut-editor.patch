@@ -1,0 +1,728 @@
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -19,6 +19,7 @@
+ from .geometry import Geometry, GeometryStore, sanitize
+ from .icons import icon_root, icon_file
+ from .autostart import autostart_enabled, set_autostart
++from .shortcuts_ui import ShortcutsWindow
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -268,6 +269,7 @@
+         refresh.connect("clicked", lambda *_: self.reload())
+         header.pack_start(refresh)
+         menu = Gio.Menu()
++        menu.append(_("Keyboard shortcuts"), "app.shortcuts")
+         menu.append(_("Start in tray at login"), "app.start-on-login")
+         menu.append(_("Keep running in tray"), "app.keep-in-tray")
+         menu.append(_("About Audigy Control"), "app.about")
+@@ -448,6 +450,16 @@
+             group.add(action_row(_("No P17V hardware mixer controls"), icon="dialog-information-symbolic"))
+             self.exclusive = None
+             self.mode_buttons = {}
++        shortcuts_group = Adw.PreferencesGroup()
++        outputs.add(shortcuts_group)
++        shortcuts_row = action_row(_("Keyboard shortcuts"),
++                                   _("Configure global output switching"),
++                                   "preferences-desktop-keyboard-shortcuts-symbolic")
++        shortcuts_button = Gtk.Button(icon_name="go-next-symbolic")
++        shortcuts_button.connect("clicked", lambda *_: self.get_application().show_shortcuts())
++        suffix(shortcuts_row, shortcuts_button)
++        shortcuts_row.set_activatable_widget(shortcuts_button)
++        shortcuts_group.add(shortcuts_row)
+         # The existing ALSA master is not assumed to control the optical passthrough.
+         self.add_controls(outputs, _("Standard DSP mixer"), [
+             ("Master Playback Volume", _("DSP master"), False),
+@@ -612,6 +624,9 @@
+         quit_action.connect("activate", lambda *_: self.quit_app())
+         self.add_action(quit_action)
+         self.set_accels_for_action("app.quit", ["<Primary>q"])
++        shortcuts_action = Gio.SimpleAction.new("shortcuts", None)
++        shortcuts_action.connect("activate", lambda *_: self.show_shortcuts())
++        self.add_action(shortcuts_action)
+         action = Gio.SimpleAction.new("about", None)
+         action.connect("activate", self.about)
+         self.add_action(action)
+@@ -720,6 +735,11 @@
+         if window.system_pages:
+             window.system_pages.page_changed()
+ 
++    def show_shortcuts(self):
++        if self.window and not self.quitting:
++            self.show_window()
++            ShortcutsWindow(self.window, self.args.mock).present()
++
+     def autostart_changed(self, action, state):
+         if self.args.mock or self.args.no_tray:
+             return
+@@ -775,6 +795,8 @@
+             self.show_window()
+         elif id == 2:
+             self.show_window("outputs")
++        elif id == 4:
++            self.show_shortcuts()
+         elif id == 41:
+             self.keep_changed(self.keep_action, GLib.Variant("b", not self.keep_in_tray))
+         elif id == 99:
+--- /dev/null
++++ b/audigy_control/shortcuts.py
+@@ -0,0 +1,200 @@
++"""GNOME session shortcuts. No keyboard grabs or background key listener."""
++from __future__ import annotations
++
++import gettext
++import os
++import shlex
++import shutil
++import uuid
++from dataclasses import dataclass
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++
++PARENT = "org.gnome.settings-daemon.plugins.media-keys"
++CHILD = PARENT + ".custom-keybinding"
++KEY = "custom-keybindings"
++BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
++BUILTINS = (PARENT, "org.gnome.desktop.wm.keybindings",
++            "org.gnome.mutter.keybindings", "org.gnome.mutter.wayland.keybindings",
++            "org.gnome.shell.keybindings")
++
++
++@dataclass(frozen=True)
++class Shortcut:
++    id: str
++    label: str
++    command: str
++    suggested: str
++
++
++def shortcuts():
++    return (
++        Shortcut("toggle", _("Switch speakers / headphones"),
++                 "audigy-control --toggle-output", "<Super><Alt>a"),
++        Shortcut("speakers", _("Speakers"),
++                 "audigy-control --output speakers", "<Super><Alt>1"),
++        Shortcut("headphones", _("Headphones"),
++                 "audigy-control --output headphones", "<Super><Alt>2"),
++        Shortcut("mute", _("Mute all"),
++                 "audigy-control --output mute", "<Super><Alt>m"),
++    )
++
++
++class ShortcutError(RuntimeError):
++    pass
++
++
++def command_mode(command):
++    """Recognize the documented commands, including manually configured ones."""
++    try:
++        words = shlex.split(command)
++    except ValueError:
++        return None
++    if not words:
++        return None
++    executable = shutil.which("audigy-control")
++    allowed = {"audigy-control", "/usr/bin/audigy-control"}
++    if executable:
++        allowed.add(executable)
++    if words[0] not in allowed:
++        return None
++    if words[1:] == ["--toggle-output"]:
++        return "toggle"
++    if len(words) == 3 and words[1] == "--output" and words[2] in (
++            "toggle", "speakers", "headphones", "mute"):
++        return words[2]
++    return None
++
++
++def gnome_session():
++    return any(part.casefold().startswith("gnome") for part in
++               os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"))
++
++
++class GnomeShortcuts:
++    def __init__(self, canonical, source=None, backend=None, require_session=True):
++        from gi.repository import Gio
++        if require_session and not gnome_session():
++            raise ShortcutError(_("Global shortcut editing is available in GNOME."))
++        self.gio, self.canonical, self.backend = Gio, canonical, backend
++        self.source = source if source is not None else Gio.SettingsSchemaSource.get_default()
++        self.parent_schema = self.source.lookup(PARENT, True) if self.source else None
++        self.child_schema = self.source.lookup(CHILD, True) if self.source else None
++        if not (self.parent_schema and self.child_schema
++                and self.parent_schema.has_key(KEY)
++                and all(self.child_schema.has_key(k) for k in ("name", "command", "binding"))):
++            raise ShortcutError(_("GNOME keyboard settings are unavailable."))
++        self.parent = self.settings(self.parent_schema)
++
++    def settings(self, schema, path=None):
++        return self.gio.Settings.new_full(schema, self.backend, path)
++
++    def entries(self):
++        for path in self.parent.get_strv(KEY):
++            # GSettings will abort on an invalid relocatable path.
++            if not (path.startswith(BASE) and path.endswith("/") and "//" not in path):
++                continue
++            entry = self.settings(self.child_schema, path)
++            yield path, entry
++
++    def matches(self, mode):
++        return [(p, e) for p, e in self.entries()
++                if command_mode(e.get_string("command")) == mode]
++
++    def current(self, mode):
++        matches = self.matches(mode)
++        if len(matches) > 1:
++            raise ShortcutError(_("Multiple shortcuts for this action exist; edit them in GNOME Settings."))
++        return matches[0][1].get_string("binding") if matches else ""
++
++    def conflict(self, binding, ignored_path=None):
++        requested = self.canonical(binding)
++        if not requested:
++            raise ShortcutError(_("Enter a valid keyboard combination."))
++        for path, entry in self.entries():
++            if path != ignored_path and self.canonical(entry.get_string("binding")) == requested:
++                return entry.get_string("name") or entry.get_string("command")
++        # Do not overwrite any built-in binding. Check the known GNOME schemas,
++        # including defaults. Extensions may have additional private bindings.
++        for schema_id in BUILTINS:
++            schema = self.source.lookup(schema_id, True)
++            if not schema or not schema.get_path():
++                continue
++            settings = self.settings(schema)
++            for key in schema.list_keys():
++                if key == KEY:
++                    continue
++                value = settings.get_value(key)
++                if value.get_type_string() == "s":
++                    values = (value.get_string(),)
++                elif value.get_type_string() == "as":
++                    values = value.unpack()
++                else:
++                    continue
++                if any(self.canonical(v) == requested for v in values):
++                    return key.replace("-", " ")
++        return None
++
++    def set_binding(self, shortcut, binding):
++        matches = self.matches(shortcut.id)
++        if len(matches) > 1:
++            raise ShortcutError(_("Multiple shortcuts for this action exist; edit them in GNOME Settings."))
++        path, entry = matches[0] if matches else (None, None)
++        if entry and entry.get_string("binding") == binding:
++            return
++        if binding:
++            binding = self.canonical(binding)
++            if not binding:
++                raise ShortcutError(_("Enter a valid keyboard combination."))
++            conflict = self.conflict(binding, path)
++            if conflict:
++                raise ShortcutError(_("Already assigned to: %s") % conflict)
++        if entry:
++            # Explicit edits of manually created Audigy commands are allowed,
++            # but their name, command and path remain untouched.
++            if not entry.is_writable("binding") or not entry.set_string("binding", binding):
++                raise ShortcutError(_("Keyboard settings are read-only."))
++        elif binding:
++            if not self.parent.is_writable(KEY):
++                raise ShortcutError(_("Keyboard settings are read-only."))
++            path = BASE + "audigy-control-" + shortcut.id + "-" + uuid.uuid4().hex + "/"
++            entry = self.settings(self.child_schema, path)
++            if not all(entry.is_writable(k) for k in ("name", "command", "binding")):
++                raise ShortcutError(_("Keyboard settings are read-only."))
++            data = {"name": "Audigy Control — " + shortcut.label,
++                    "command": shortcut.command, "binding": binding}
++            # Publish only after all child fields are written. Re-read the
++            # parent list just before appending, preserving existing entries.
++            entry.delay()
++            for key, value in data.items():
++                if not entry.set_string(key, value):
++                    entry.revert()
++                    raise ShortcutError(_("Could not save keyboard settings."))
++            entry.apply()
++            paths = self.parent.get_strv(KEY)
++            if not self.parent.set_strv(KEY, [*paths, path]):
++                for key in data:
++                    entry.reset(key)
++                entry.apply()
++                raise ShortcutError(_("Could not save keyboard settings."))
++        self.gio.Settings.sync()
++
++
++class MockShortcuts:
++    def __init__(self, canonical):
++        self.canonical = canonical
++        self.bindings = {}
++
++    def current(self, mode):
++        return self.bindings.get(mode, "")
++
++    def set_binding(self, shortcut, binding):
++        if binding:
++            binding = self.canonical(binding)
++            if not binding:
++                raise ShortcutError(_("Enter a valid keyboard combination."))
++            for other in shortcuts():
++                if other.id != shortcut.id and self.current(other.id) == binding:
++                    raise ShortcutError(_("Already assigned to: %s") % other.label)
++        self.bindings[shortcut.id] = binding
+--- /dev/null
++++ b/audigy_control/shortcuts_ui.py
+@@ -0,0 +1,171 @@
++"""GTK4/libadwaita editor for GNOME's native global shortcuts."""
++from __future__ import annotations
++
++import gettext
++import os
++from gi.repository import Adw, Gdk, Gtk
++from .shortcuts import GnomeShortcuts, MockShortcuts, ShortcutError, shortcuts
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++
++
++def canonical(value):
++    if not value:
++        return ""
++    valid, key, mods = Gtk.accelerator_parse(value)
++    if not valid or not key or not Gtk.accelerator_valid(key, mods):
++        return ""
++    return Gtk.accelerator_name(Gdk.keyval_to_lower(key), mods)
++
++
++def label_for(value):
++    valid, key, mods = Gtk.accelerator_parse(value) if value else (False, 0, 0)
++    return Gtk.accelerator_get_label(key, mods) if valid else value
++
++
++def safe_binding(value):
++    valid, key, mods = Gtk.accelerator_parse(value.strip())
++    required = (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK |
++                Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.META_MASK |
++                Gdk.ModifierType.HYPER_MASK)
++    if not valid or not (mods & required):
++        return ""
++    return canonical(value.strip())
++
++
++class ShortcutsWindow(Adw.PreferencesWindow):
++    def __init__(self, parent, mock=False):
++        super().__init__(transient_for=parent, modal=True, title=_("Keyboard shortcuts"))
++        self.set_default_size(620, 480)
++        self.set_search_enabled(False)
++        page = Adw.PreferencesPage()
++        self.add(page)
++        group = Adw.PreferencesGroup(
++            title=_("Global keyboard shortcuts"),
++            description=_("Managed by GNOME. They work even when Audigy Control is closed."))
++        page.add(group)
++        try:
++            self.store = MockShortcuts(canonical) if mock else GnomeShortcuts(canonical)
++        except ShortcutError as error:
++            group.set_description(str(error))
++            row = Adw.ActionRow(title=_("Configure shortcuts in your desktop settings"))
++            row.set_subtitle(_("Use the audigy-control command-line output options."))
++            group.add(row)
++            return
++        if mock:
++            group.set_description(_("Simulation mode — no system settings are changed"))
++        self.rows = {}
++        for shortcut in shortcuts():
++            row = Adw.ActionRow(title=shortcut.label)
++            row.set_use_markup(False)
++            edit = Gtk.Button(label=_("Edit"))
++            clear = Gtk.Button(icon_name="edit-clear-symbolic")
++            clear.set_tooltip_text(_("Clear shortcut"))
++            for widget in (edit, clear):
++                widget.set_valign(Gtk.Align.CENTER)
++                row.add_suffix(widget)
++            row.set_activatable_widget(edit)
++            edit.connect("clicked", lambda _button, item=shortcut: self.edit(item))
++            clear.connect("clicked", lambda _button, item=shortcut: self.save(item, ""))
++            group.add(row)
++            self.rows[shortcut.id] = (row, edit, clear)
++        self.refresh()
++
++    def refresh(self):
++        for shortcut in shortcuts():
++            row, edit, clear = self.rows[shortcut.id]
++            try:
++                current = self.store.current(shortcut.id)
++                row.set_subtitle(label_for(current) if current else
++                                 _("Not assigned · Suggested: %s") % label_for(shortcut.suggested))
++                edit.set_sensitive(True)
++                clear.set_sensitive(bool(current))
++            except ShortcutError as error:
++                row.set_subtitle(str(error))
++                edit.set_sensitive(False)
++                clear.set_sensitive(False)
++
++    def save(self, shortcut, binding):
++        try:
++            self.store.set_binding(shortcut, binding)
++        except ShortcutError as error:
++            self.add_toast(Adw.Toast.new(str(error)))
++        self.refresh()
++
++    def edit(self, shortcut):
++        try:
++            current = self.store.current(shortcut.id)
++        except ShortcutError as error:
++            self.add_toast(Adw.Toast.new(str(error)))
++            self.refresh()
++            return
++        dialog = Adw.MessageDialog(transient_for=self, modal=True,
++                                   heading=shortcut.label,
++                                   body=_("Record a combination or enter it in GTK accelerator notation."))
++        dialog.add_response("cancel", _("Cancel"))
++        dialog.add_response("apply", _("Apply"))
++        dialog.set_default_response("apply")
++        dialog.set_close_response("cancel")
++        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
++        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
++        entry = Gtk.Entry(text=current or shortcut.suggested)
++        entry.set_placeholder_text("<Super><Alt>a")
++        box.append(entry)
++        record = Gtk.ToggleButton(label=_("Record shortcut"))
++        box.append(record)
++        suggested = Gtk.Button(label=_("Use suggested shortcut"))
++        box.append(suggested)
++        dialog.set_extra_child(box)
++        def suggest(*_args):
++            record.set_active(False)
++            entry.set_text(shortcut.suggested)
++
++        suggested.connect("clicked", suggest)
++
++        def update(*_args):
++            dialog.set_response_enabled("apply", not record.get_active()
++                                        and bool(safe_binding(entry.get_text())))
++
++        def recording(button):
++            button.set_label(_("Press a key combination…") if button.get_active()
++                             else _("Record shortcut"))
++            dialog.set_response_enabled("apply", not button.get_active()
++                                        and bool(safe_binding(entry.get_text())))
++
++        def pressed(controller, key, _keycode, state):
++            if not record.get_active():
++                return False
++            mods = state & Gtk.accelerator_get_default_mod_mask()
++            if key == Gdk.KEY_Escape and not mods:
++                record.set_active(False)
++                return True
++            if key in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R, Gdk.KEY_Control_L,
++                       Gdk.KEY_Control_R, Gdk.KEY_Alt_L, Gdk.KEY_Alt_R,
++                       Gdk.KEY_Super_L, Gdk.KEY_Super_R, Gdk.KEY_Meta_L,
++                       Gdk.KEY_Meta_R, Gdk.KEY_Hyper_L, Gdk.KEY_Hyper_R):
++                return True
++            value = Gtk.accelerator_name(Gdk.keyval_to_lower(key), mods)
++            if safe_binding(value):
++                entry.set_text(value)
++                record.set_active(False)
++            else:
++                record.set_label(_("Use Ctrl, Alt or Super with another key"))
++            return True
++
++        controller = Gtk.EventControllerKey()
++        controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
++        controller.connect("key-pressed", pressed)
++        dialog.add_controller(controller)
++        entry.connect("changed", update)
++        record.connect("toggled", recording)
++
++        def response(_dialog, response_id):
++            if response_id == "apply":
++                binding = safe_binding(entry.get_text())
++                if binding:
++                    self.save(shortcut, binding)
++
++        dialog.connect("response", response)
++        update()
++        dialog.present()
+--- a/audigy_control/tray_model.py
++++ b/audigy_control/tray_model.py
+@@ -62,6 +62,7 @@
+     return Entry(0, {"children-display": "submenu"}, (
+         item(1, _("Open Audigy Control")),
+         item(2, _("Output settings")),
++        item(4, _("Keyboard shortcuts")),
+         separator(3),
+         radio(10, _("Speakers")),
+         radio(11, _("Headphones")),
+--- a/meson.build
++++ b/meson.build
+@@ -16,6 +16,8 @@
+   'audigy_control/tray_model.py',
+   'audigy_control/geometry.py',
+   'audigy_control/autostart.py',
++  'audigy_control/shortcuts.py',
++  'audigy_control/shortcuts_ui.py',
+   'audigy_control/icons.py',
+   subdir: 'audigy_control',
+ )
+--- a/po/POTFILES
++++ b/po/POTFILES
+@@ -2,3 +2,5 @@
+ audigy_control/card_ui.py
+ audigy_control/system_ui.py
+ audigy_control/tray_model.py
++audigy_control/shortcuts.py
++audigy_control/shortcuts_ui.py
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -444,3 +444,78 @@
+ 
+ msgid "Start in tray at login"
+ msgstr "Стартиране в трея при вход"
++
++msgid "Keyboard shortcuts"
++msgstr "Клавишни комбинации"
++
++msgid "Configure global output switching"
++msgstr "Настройване на глобално превключване на изходите"
++
++msgid "Switch speakers / headphones"
++msgstr "Превключване между колони и слушалки"
++
++msgid "Global shortcut editing is available in GNOME."
++msgstr "Глобалните клавишни комбинации могат да се редактират в GNOME."
++
++msgid "GNOME keyboard settings are unavailable."
++msgstr "Настройките на клавиатурата на GNOME не са налични."
++
++msgid "Multiple shortcuts for this action exist; edit them in GNOME Settings."
++msgstr "Има няколко комбинации за това действие; редактирайте ги в настройките на GNOME."
++
++msgid "Enter a valid keyboard combination."
++msgstr "Въведете валидна клавишна комбинация."
++
++msgid "Already assigned to: %s"
++msgstr "Вече е зададена за: %s"
++
++msgid "Keyboard settings are read-only."
++msgstr "Настройките на клавиатурата са само за четене."
++
++msgid "Could not save keyboard settings."
++msgstr "Настройките на клавиатурата не могат да бъдат запазени."
++
++msgid "Global keyboard shortcuts"
++msgstr "Глобални клавишни комбинации"
++
++msgid "Managed by GNOME. They work even when Audigy Control is closed."
++msgstr "Управлявани от GNOME. Работят дори когато Audigy Control е затворен."
++
++msgid "Configure shortcuts in your desktop settings"
++msgstr "Настройте комбинациите в настройките на работната среда"
++
++msgid "Use the audigy-control command-line output options."
++msgstr "Използвайте командите на audigy-control за превключване на изходите."
++
++msgid "Simulation mode — no system settings are changed"
++msgstr "Режим на симулация — системните настройки не се променят"
++
++msgid "Edit"
++msgstr "Редактиране"
++
++msgid "Clear shortcut"
++msgstr "Изчистване на комбинацията"
++
++msgid "Not assigned · Suggested: %s"
++msgstr "Няма зададена · Предложение: %s"
++
++msgid "Record a combination or enter it in GTK accelerator notation."
++msgstr "Запишете комбинация или я въведете във формат GTK."
++
++msgid "Cancel"
++msgstr "Отказ"
++
++msgid "Apply"
++msgstr "Прилагане"
++
++msgid "Record shortcut"
++msgstr "Запис на комбинация"
++
++msgid "Use suggested shortcut"
++msgstr "Използване на предложената комбинация"
++
++msgid "Press a key combination…"
++msgstr "Натиснете клавишна комбинация…"
++
++msgid "Use Ctrl, Alt or Super with another key"
++msgstr "Използвайте Ctrl, Alt или Super с друг клавиш"
+--- a/README.md
++++ b/README.md
+@@ -221,7 +221,14 @@
+ audigy-control --output mute
+ ```
+ 
+-Set custom shortcuts in GNOME Settings → Keyboard → View and Customize
++Use the **Keyboard shortcuts** editor in Audigy Control (menu or Outputs page)
++to record, edit or clear combinations in GNOME's own custom shortcuts.
++No shortcuts are installed until you explicitly assign them. Existing
++unrelated custom shortcuts are preserved; known GNOME binding conflicts
++are rejected. Desktop extensions may still reserve additional shortcuts.
++Outside GNOME, use your desktop's own shortcut settings.
++
++Alternatively, set custom shortcuts in GNOME Settings → Keyboard → View and Customize
+ Shortcuts → Custom Shortcuts (or use your desktop's shortcut settings).
+ For example, Super+Alt+A can toggle the outputs. A toggle from both or
+ mute selects headphones first. Specify `--card Audigy2` if needed. The
+--- /dev/null
++++ b/tests/test_shortcuts.py
+@@ -0,0 +1,144 @@
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from audigy_control.shortcuts import (BASE, CHILD, KEY, PARENT, GnomeShortcuts,
++                                     MockShortcuts, ShortcutError, command_mode,
++                                     gnome_session, shortcuts)
++
++try:
++    from gi.repository import Gio
++except ImportError:
++    Gio = None
++
++ITEMS = {item.id: item for item in shortcuts()}
++
++
++def canonical(value):
++    # The actual UI uses Gtk.accelerator_parse/name. Here we exercise the
++    # settings backend, with a deterministic canonicalizer and no display.
++    return value.replace("<Ctrl>", "<Control>").casefold() if value.startswith("<") else ""
++
++
++SCHEMAS = """<schemalist>
++  <schema id="org.gnome.settings-daemon.plugins.media-keys"
++          path="/org/gnome/settings-daemon/plugins/media-keys/">
++    <key name="custom-keybindings" type="as"><default>[]</default></key>
++    <key name="terminal" type="as"><default>['&lt;Control&gt;&lt;Alt&gt;t']</default></key>
++  </schema>
++  <schema id="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding">
++    <key name="name" type="s"><default>''</default></key>
++    <key name="command" type="s"><default>''</default></key>
++    <key name="binding" type="s"><default>''</default></key>
++  </schema>
++  <schema id="org.gnome.desktop.wm.keybindings" path="/org/gnome/desktop/wm/keybindings/">
++    <key name="switch-input-source" type="as"><default>['&lt;Super&gt;space']</default></key>
++  </schema>
++</schemalist>"""
++
++
++class ModelTests(unittest.TestCase):
++    def test_command_identity(self):
++        for item in ITEMS.values():
++            self.assertEqual(command_mode(item.command), item.id)
++        self.assertEqual(command_mode("/usr/bin/audigy-control --output toggle"), "toggle")
++        for cmd in ("audigy-control --show", "audigy-control --mock --output speakers",
++                    "echo audigy-control --output mute", "audigy-control --output both", "'"):
++            self.assertIsNone(command_mode(cmd))
++
++    def test_session_detection(self):
++        with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME:GNOME-Classic"}):
++            self.assertTrue(gnome_session())
++        with patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE"}):
++            self.assertFalse(gnome_session())
++
++    def test_mock_never_writes_system_settings(self):
++        mock = MockShortcuts(canonical)
++        self.assertEqual(mock.current("toggle"), "")
++        mock.set_binding(ITEMS["toggle"], "<Super><Alt>a")
++        with self.assertRaises(ShortcutError):
++            mock.set_binding(ITEMS["mute"], "<Super><Alt>a")
++        mock.set_binding(ITEMS["toggle"], "")
++        self.assertEqual(mock.current("toggle"), "")
++
++
++@unittest.skipUnless(Gio and hasattr(Gio, "memory_settings_backend_new")
++                     and shutil.which("glib-compile-schemas"), "GSettings test backend unavailable")
++class SettingsTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.temp.cleanup)
++        Path(self.temp.name, "test.gschema.xml").write_text(SCHEMAS)
++        subprocess.run(["glib-compile-schemas", "--strict", self.temp.name], check=True)
++        self.source = Gio.SettingsSchemaSource.new_from_directory(self.temp.name, None, False)
++        self.backend = Gio.memory_settings_backend_new()
++        self.store = GnomeShortcuts(canonical, self.source, self.backend, require_session=False)
++
++    def external(self, name="Terminal", command="gnome-terminal", binding="<Super>t", slot="custom0"):
++        path = BASE + slot + "/"
++        entry = self.store.settings(self.source.lookup(CHILD, True), path)
++        for k, v in (("name", name), ("command", command), ("binding", binding)):
++            self.assertTrue(entry.set_string(k, v))
++        self.assertTrue(self.store.parent.set_strv(KEY, [*self.store.parent.get_strv(KEY), path]))
++        return path, entry
++
++    def test_read_only_startup_and_add_preserve_existing(self):
++        path, entry = self.external()
++        self.assertEqual(self.store.current("toggle"), "")
++        self.assertEqual(self.store.parent.get_strv(KEY), [path])
++        self.store.set_binding(ITEMS["toggle"], "<Super><Alt>a")
++        self.assertEqual(self.store.current("toggle"), "<super><alt>a")
++        self.assertEqual(self.store.parent.get_strv(KEY)[0], path)
++        self.assertEqual(entry.get_string("command"), "gnome-terminal")
++        self.assertEqual(entry.get_string("binding"), "<Super>t")
++        paths = self.store.parent.get_strv(KEY)
++        self.assertEqual(len(paths), 2)
++        self.store.set_binding(ITEMS["toggle"], "<Super><Alt>b")
++        self.assertEqual(self.store.parent.get_strv(KEY), paths)
++        self.assertEqual(self.store.current("toggle"), "<super><alt>b")
++        self.store.set_binding(ITEMS["toggle"], "")
++        self.assertEqual(self.store.current("toggle"), "")
++        self.assertEqual(entry.get_string("binding"), "<Super>t")
++
++    def test_custom_conflict_keeps_all_entries(self):
++        path, entry = self.external(binding="<Ctrl><Alt>a")
++        with self.assertRaisesRegex(ShortcutError, "Terminal"):
++            self.store.set_binding(ITEMS["toggle"], "<Control><Alt>a")
++        self.assertEqual(self.store.parent.get_strv(KEY), [path])
++        self.assertEqual(entry.get_string("binding"), "<Ctrl><Alt>a")
++
++    def test_builtin_conflict_keeps_all_entries(self):
++        for binding in ("<Ctrl><Alt>t", "<Super>space"):
++            with self.assertRaises(ShortcutError):
++                self.store.set_binding(ITEMS["toggle"], binding)
++        self.assertEqual(self.store.parent.get_strv(KEY), [])
++
++    def test_duplicate_audigy_action_rejected(self):
++        self.external("Audigy One", "audigy-control --toggle-output", slot="custom0")
++        self.external("Audigy Two", "audigy-control --output toggle", slot="custom1")
++        with self.assertRaises(ShortcutError):
++            self.store.set_binding(ITEMS["toggle"], "<Super><Alt>a")
++        with self.assertRaises(ShortcutError):
++            self.store.current("toggle")
++        self.assertEqual(len(self.store.parent.get_strv(KEY)), 2)
++
++    def test_existing_manual_binding_edited_in_place(self):
++        path, entry = self.external("My existing Audigy", "/usr/bin/audigy-control --output speakers")
++        self.store.set_binding(ITEMS["speakers"], "<Super><Alt>1")
++        self.assertEqual(self.store.parent.get_strv(KEY), [path])
++        self.assertEqual(entry.get_string("name"), "My existing Audigy")
++        self.assertEqual(entry.get_string("command"), "/usr/bin/audigy-control --output speakers")
++        self.assertEqual(entry.get_string("binding"), "<super><alt>1")
++
++    def test_assign_same_action_twice(self):
++        self.store.set_binding(ITEMS["toggle"], "<Super><Alt>a")
++        self.store.set_binding(ITEMS["toggle"], "<Super><Alt>a")
++        self.assertEqual(len(self.store.parent.get_strv(KEY)), 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/tests/test_tray.py
++++ b/tests/test_tray.py
+@@ -19,6 +19,7 @@
+         for id in (10, 11, 12, 13, 14, 20, 21, 22, 30, 31, 32):
+             self.assertFalse(index[id].props["enabled"])
+         self.assertTrue(index[1].props["enabled"])
++        self.assertTrue(index[4].props["enabled"])
+         self.assertTrue(index[99].props["enabled"])
+ 
+     def test_exclusive_mode(self):

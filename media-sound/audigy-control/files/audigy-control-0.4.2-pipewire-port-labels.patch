@@ -1,0 +1,120 @@
+--- a/audigy_control/system_audio.py
++++ b/audigy_control/system_audio.py
+@@ -18,18 +18,39 @@
+ 
+ 
+ def options(value):
+-    """Normalize pactl versions' array or object representations."""
++    """Normalize pactl versions' array or object representations.
++
++    Keep the real port/profile identifier for routing; only repair its label.
++    """
+     if isinstance(value, dict):
+-        return {str(k): (str(v.get("description", k)) if isinstance(v, dict) else str(v))
+-                for k, v in value.items()}
+-    if isinstance(value, list):
+-        return {str(v["name"]): str(v.get("description", v["name"]))
+-                for v in value if isinstance(v, dict) and "name" in v}
+-    return {}
++        entries = value.items()
++    elif isinstance(value, list):
++        entries = ((v.get("name"), v) for v in value if isinstance(v, dict))
++    else:
++        return {}
++
++    labels = {
++        "iec958-stereo-output": "Digital output (S/PDIF)",
++        "iec958-stereo-input": "Digital input (S/PDIF)",
++        "analog-output-lineout": "Analog line out",
++        "analog-output-headphones": "Headphones",
++        "analog-output-speaker": "Speakers",
++        "analog-input-linein": "Line in",
++        "analog-input-mic": "Microphone",
++    }
++    result = {}
++    for name, metadata in entries:
++        # A missing identifier cannot be used safely for set-port/profile.
++        if not display_text(name):
++            continue
++        description = metadata.get("description") if isinstance(metadata, dict) else metadata
++        result[name] = display_text(description) or labels.get(name, name)
++    return result
+ 
+ 
+ def active(value):
+-    return str(value.get("name", "")) if isinstance(value, dict) else str(value or "")
++    name = value.get("name") if isinstance(value, dict) else value
++    return name if display_text(name) else ""
+ 
+ 
+ def integer(value, default=-1):
+@@ -128,8 +149,10 @@
+     serial = str(props.get("object.serial") or
+                  f'{raw.get("client", "")}:{props.get("application.process.id", "")}:{app}:{media}')
+     target = integer(raw.get("sink" if kind == "sink-input" else "source"))
+-    mon = str(raw.get("monitor_source_name") or "")
+-    is_monitor = bool(raw.get("monitor_of_sink_name") not in (None, "", "n/a") or
++    mon = display_text(raw.get("monitor_source_name"))
++    if mon.casefold() == "n/a":
++        mon = ""
++    is_monitor = bool(display_text(raw.get("monitor_of_sink_name")).casefold() not in ("", "n/a") or
+                       (0 <= integer(raw.get("monitor_of_sink")) < 4294967295) or
+                       name.endswith(".monitor"))
+     return Endpoint(kind, idx, name, title, state, bool(raw.get("mute")), chans,
+--- a/tests/test_system_audio.py
++++ b/tests/test_system_audio.py
+@@ -6,7 +6,7 @@
+ import unittest
+ from audigy_control.system_audio import (
+     AudioError, MockPulseBackend, PulseBackend, parse_snapshot,
+-    balanced_channels, parse_endpoint, NORM,
++    balanced_channels, parse_endpoint, options, active, NORM,
+ )
+ from audigy_control.card_status import pcm_activity
+ from audigy_control.meter import peak_pcm
+@@ -111,6 +111,45 @@
+         raw["properties"] = {"application.name": "(null)", "media.name": "Music"}
+         self.assertEqual(parse_endpoint("sink-input", raw).title, "Music")
+ 
++    def test_null_port_label_keeps_identifier(self):
++        for representation in (
++            {"iec958-stereo-output": {"description": "(null)"}},
++            [{"name": "iec958-stereo-output", "description": None}],
++        ):
++            with self.subTest(ports=representation):
++                self.runner.groups["sinks"] = [dict(
++                    SINK, ports=representation, active_port={"name": "iec958-stereo-output",
++                                                           "description": "(null)"})]
++                sink = self.backend.snapshot().of("sink")[0]
++                self.assertEqual(sink.ports, {"iec958-stereo-output": "Digital output (S/PDIF)"})
++                self.assertEqual(sink.port, "iec958-stereo-output")
++                self.backend.apply(sink.key, "port", sink.port)
++                self.assertEqual(self.runner.commands[-1][-1], "iec958-stereo-output")
++
++    def test_options_preserve_valid_descriptions(self):
++        self.assertEqual(options({"analog-output-lineout": {"description": "Line Output"},
++                                  "custom-profile": {"description": "(null)"},
++                                  "virtual": "Virtual port"}),
++                         {"analog-output-lineout": "Line Output",
++                          "custom-profile": "custom-profile", "virtual": "Virtual port"})
++
++    def test_options_skip_missing_identifiers(self):
++        self.assertEqual(options([{"name": None, "description": "No name"},
++                                  {"name": "(null)", "description": "Invalid"},
++                                  {"name": "known", "description": None}]), {"known": "known"})
++        self.assertEqual(active({"name": None}), "")
++        self.assertEqual(active("(null)"), "")
++
++    def test_null_monitor_metadata(self):
++        for missing in (None, "", "(null)", "n/a"):
++            sink = parse_endpoint("sink", dict(SINK, monitor_source_name=missing))
++            self.assertEqual(sink.monitor, "")
++            source = parse_endpoint("source", {"index": 83, "name": "camera",
++                                                 "monitor_of_sink_name": missing})
++            self.assertFalse(source.is_monitor)
++        monitor = parse_endpoint("source", dict(SOURCE, monitor_of_sink_name="(null)"))
++        self.assertTrue(monitor.is_monitor)
++
+     def test_set_volume_preserves_balance(self):
+         key = self.backend.snapshot().of("sink")[0].key
+         self.backend.apply(key, "volume", 50)
