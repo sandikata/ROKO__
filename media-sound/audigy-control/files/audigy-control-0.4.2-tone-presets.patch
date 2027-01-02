@@ -1,0 +1,509 @@
+--- a/audigy_control/backend.py
++++ b/audigy_control/backend.py
+@@ -243,7 +243,7 @@
+         for name in ("I2S", "IEC958"):
+             add(f"{name} Output Playback Volume", INTEGER, 207, (207, 207))
+         add("Master Playback Volume", INTEGER, 100, (100,))
+-        add("Tone Control - Switch", BOOLEAN, 1, (0,))
++        add("Tone Control - Switch", BOOLEAN, 1, (0, 0))
+         for name in ("Bass", "Treble"):
+             add(f"Tone Control - {name}", INTEGER, 40, (20, 20))
+         for name in ("Front", "Surround", "Side", "PCM Front", "PCM Surround",
+--- /dev/null
++++ b/audigy_control/tone.py
+@@ -0,0 +1,113 @@
++"""Preset definitions for the standard FX8010 tone controls, not Creative EAX."""
++from __future__ import annotations
++
++from dataclasses import dataclass
++import gettext
++import os
++
++from .backend import BOOLEAN, INTEGER, Control, MixerError
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++
++TONE_SWITCH = "Tone Control - Switch"
++BASS = "Tone Control - Bass"
++TREBLE = "Tone Control - Treble"
++
++
++@dataclass(frozen=True)
++class Preset:
++    key: str
++    label: str
++    bass: int | None
++    treble: int | None
++    menu_id: int
++
++    @property
++    def title(self):
++        if self.bass is None:
++            return self.label
++        return f"{self.label} · {self.bass - 20:+d} / {self.treble - 20:+d}"
++
++
++# Raw ALSA positions (0..40), NOT measured dB. The values are intentionally
++# modest starting points; they are community presets, not factory EAX effects.
++PRESETS = (
++    Preset("direct", _("Direct (bypass)"), None, None, 51),
++    Preset("neutral", _("Centered"), 20, 20, 52),
++    Preset("warm", _("Warm"), 25, 17, 53),
++    Preset("bass", _("Bass boost"), 30, 20, 54),
++    Preset("bright", _("Bright"), 18, 27, 55),
++    Preset("loudness", _("Bass and treble boost"), 28, 25, 56),
++)
++PRESET_BY_KEY = {p.key: p for p in PRESETS}
++PRESET_BY_MENU_ID = {p.menu_id: p for p in PRESETS}
++
++
++@dataclass(frozen=True)
++class ToneState:
++    switch: Control
++    bass: Control
++    treble: Control
++
++    @property
++    def preset(self):
++        if not any(self.switch.values):
++            return "direct"
++        if all(self.switch.values):
++            for preset in PRESETS[1:]:
++                if (self.bass.values == (preset.bass,) * 2 and
++                        self.treble.values == (preset.treble,) * 2):
++                    return preset.key
++        return "custom"
++
++    @property
++    def writable(self):
++        return all(c.writable for c in (self.switch, self.bass, self.treble))
++
++
++class TonePolicy:
++    def __init__(self, backend):
++        self.backend = backend
++
++    def read(self):
++        switch = self.backend.read(TONE_SWITCH)
++        bass = self.backend.read(BASS)
++        treble = self.backend.read(TREBLE)
++        if (switch.type != BOOLEAN or (switch.minimum, switch.maximum) != (0, 1)
++                or len(switch.values) not in (1, 2)
++                or any(v not in (0, 1) for v in switch.values)):
++            raise MixerError(f"{switch.name}: unexpected control format")
++        for control in (bass, treble):
++            if (control.type != INTEGER or (control.minimum, control.maximum) != (0, 40)
++                    or len(control.values) != 2 or any(not 0 <= v <= 40 for v in control.values)):
++                raise MixerError(f"{control.name}: unexpected control format")
++        return ToneState(switch, bass, treble)
++
++    def apply(self, key):
++        preset = PRESET_BY_KEY.get(key)
++        if preset is None:
++            raise MixerError("Unknown tone preset")
++        state = self.read()
++        if state.preset == key:
++            return
++        if not state.writable:
++            raise MixerError(_("Tone controls are locked or read-only"))
++        off = (0,) * len(state.switch.values)
++        on = (1,) * len(state.switch.values)
++
++        def write(control, values):
++            actual = self.backend.write(control.name, values)
++            if actual.values != values:
++                raise MixerError(f"{control.name}: hardware did not accept value")
++
++        # Bypass while changing coefficients; only enable after both writes
++        # succeed. If a write fails, report it and leave the tone stage bypassed.
++        if any(state.switch.values):
++            write(state.switch, off)
++        if key == "direct":
++            return  # Keep both manual levels intact for later use.
++        for control, value in ((state.bass, preset.bass), (state.treble, preset.treble)):
++            if control.values != (value, value):
++                write(control, (value, value))
++        write(state.switch, on)
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -21,6 +21,7 @@
+ from .autostart import autostart_enabled, set_autostart
+ from .shortcuts_ui import ShortcutsWindow
+ from .page_ui import WidePreferencesPage
++from .tone import PRESETS, PRESET_BY_MENU_ID, TonePolicy
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -232,6 +233,55 @@
+ 
+     def enum_changed(self, widget, _param):
+         self.set_value(0, int(widget.get_selected()))
++
++class TonePresetPanel:
++    def __init__(self, window, page):
++        self.window = window
++        group = Adw.PreferencesGroup(
++            title=_("Tone presets"),
++            description=_("Audigy Control presets · FX8010 hardware · not Creative EAX. "
++                          "Values are steps relative to 20, not dB."))
++        self.row = Adw.ComboRow(title=_("Tone preset"),
++                                model=Gtk.StringList.new(
++                                    [p.title for p in PRESETS] + [_("Custom")]))
++        group.add(self.row)
++        warning = Gtk.Label(
++            label=_("Boosts can clip loud signals. Start at a low playback level. "
++                    "Raw S/PDIF or other bypass paths may not be affected."),
++            xalign=0, wrap=True)
++        warning.add_css_class("dim-label")
++        group.add(warning)
++        page.add(group)
++        self.refresh()
++        self.row.connect("notify::selected", self.selected)
++
++    def refresh(self):
++        old = self.window.updating
++        self.window.updating = True
++        try:
++            state = self.window.tone_policy.read()
++            self.row.set_selected(next((i for i, p in enumerate(PRESETS)
++                                        if p.key == state.preset), len(PRESETS)))
++            self.row.set_sensitive(state.writable)
++            self.row.set_subtitle("" if state.writable else
++                                  _("Tone controls are locked or read-only"))
++        except MixerError:
++            self.row.set_selected(len(PRESETS))
++            self.row.set_sensitive(False)
++            self.row.set_subtitle(_("Control unavailable"))
++        finally:
++            self.window.updating = old
++
++    def selected(self, row, _param):
++        if self.window.updating:
++            return
++        index = row.get_selected()
++        if index < len(PRESETS):
++            self.window.perform(lambda: self.window.tone_policy.apply(PRESETS[index].key))
++        else:
++            # Custom is a readback indicator, not a command.
++            self.refresh()
++
+ 
+ class Window(Adw.ApplicationWindow):
+     def __init__(self, app, args):
+@@ -363,6 +413,7 @@
+             self.stack.set_visible_child_name("devices")
+             return
+         self.policy = OutputPolicy(self.backend)
++        self.tone_policy = TonePolicy(self.backend)
+ 
+         device = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+         device.add_css_class("card")
+@@ -468,6 +519,7 @@
+ 
+         tone = WidePreferencesPage()
+         self.stack.add_titled(tone, "tone", _("Tone"))
++        self.panels.append(TonePresetPanel(self, tone))
+         self.add_controls(tone, _("Hardware tone control"), [
+             ("Tone Control - Switch", _("Enable tone control"), False),
+             ("Tone Control - Bass", _("Bass"), True),
+@@ -780,13 +832,21 @@
+             except MixerError:
+                 volumes.append(())
+                 writable.append(False)
++        tone, tone_writable = None, False
++        if window.backend:
++            try:
++                state = window.tone_policy.read()
++                tone, tone_writable = state.preset, state.writable
++            except MixerError:
++                pass
+         self.tray.update(TrayState(
+             analog=bool(switches[0].values[0]) if switches[0] else None,
+             optical=bool(switches[1].values[0]) if switches[1] else None,
+             analog_volume=volumes[0], optical_volume=volumes[1],
+             analog_writable=writable[0], optical_writable=writable[1],
+             modes_writable=all(x and x.writable for x in switches),
+-            exclusive=window.exclusive_value, keep=self.keep_in_tray))
++            exclusive=window.exclusive_value, keep=self.keep_in_tray,
++            tone=tone, tone_writable=tone_writable))
+ 
+     def tray_action(self, id):
+         window = self.window
+@@ -806,6 +866,8 @@
+             modes = {10: (False, True), 11: (True, False), 12: (True, True), 13: (False, False)}
+             if id in modes:
+                 window.mode_clicked(None, *modes[id])
++            elif id in PRESET_BY_MENU_ID:
++                window.perform(lambda: window.tone_policy.apply(PRESET_BY_MENU_ID[id].key))
+             elif id == 14 and window.exclusive:
+                 window.exclusive.set_active(not window.exclusive.get_active())
+             elif id in (21, 22, 31, 32):
+--- a/audigy_control/tray_model.py
++++ b/audigy_control/tray_model.py
+@@ -3,6 +3,8 @@
+ from dataclasses import dataclass
+ import gettext
+ import os
++
++from .tone import PRESETS
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -18,6 +20,8 @@
+     optical_writable: bool = False
+     exclusive: bool = False
+     keep: bool = False
++    tone: str | None = None
++    tone_writable: bool = False
+ 
+     @property
+     def mode(self):
+@@ -73,6 +77,13 @@
+         separator(15),
+         volume(20, _("Headphones / analog output"), state.analog_volume, state.analog_writable),
+         volume(30, _("Optical S/PDIF"), state.optical_volume, state.optical_writable),
++        Entry(50, {"label": _("Tone presets"), "enabled": state.tone_writable,
++                   "visible": True, "children-display": "submenu"},
++              tuple(item(p.menu_id, p.title, state.tone_writable,
++                         **{"toggle-type": "radio", "toggle-state": int(state.tone == p.key)})
++                    for p in PRESETS) +
++              (item(57, _("Custom"), False, **{"toggle-type": "radio",
++                                              "toggle-state": int(state.tone == "custom")}),)),
+         separator(40),
+         item(41, _("Keep running in tray"), True,
+              **{"toggle-type": "checkmark", "toggle-state": int(state.keep)}),
+--- a/meson.build
++++ b/meson.build
+@@ -6,6 +6,7 @@
+   'audigy_control/__main__.py',
+   'audigy_control/backend.py',
+   'audigy_control/model.py',
++  'audigy_control/tone.py',
+   'audigy_control/ui.py',
+   'audigy_control/card_status.py',
+   'audigy_control/card_ui.py',
+--- a/po/POTFILES
++++ b/po/POTFILES
+@@ -4,3 +4,4 @@
+ audigy_control/tray_model.py
+ audigy_control/shortcuts.py
+ audigy_control/shortcuts_ui.py
++audigy_control/tone.py
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -519,3 +519,39 @@
+ 
+ msgid "Use Ctrl, Alt or Super with another key"
+ msgstr "Използвайте Ctrl, Alt или Super с друг клавиш"
++
++msgid "Direct (bypass)"
++msgstr "Директен"
++
++msgid "Centered"
++msgstr "Средно положение"
++
++msgid "Warm"
++msgstr "Топъл звук"
++
++msgid "Bass boost"
++msgstr "Подсилени ниски"
++
++msgid "Bright"
++msgstr "Ярък звук"
++
++msgid "Bass and treble boost"
++msgstr "Подсилен звук"
++
++msgid "Custom"
++msgstr "Потребителски"
++
++msgid "Tone presets"
++msgstr "Предварително зададени настройки"
++
++msgid "Tone preset"
++msgstr "Предварително зададена настройка"
++
++msgid "Tone controls are locked or read-only"
++msgstr "Тонконтролите са заключени или само за четене"
++
++msgid "Audigy Control presets · FX8010 hardware · not Creative EAX. Values are steps relative to 20, not dB."
++msgstr "Предварително зададени настройки на Audigy Control · хардуерен FX8010 · не са Creative EAX. Стойностите са стъпки спрямо 20, а не dB."
++
++msgid "Boosts can clip loud signals. Start at a low playback level. Raw S/PDIF or other bypass paths may not be affected."
++msgstr "Подсилването може да причини клипинг при силен сигнал. Започнете с ниска сила на звука. Директният S/PDIF и други обходни пътища може да не се влияят."
+--- /dev/null
++++ b/tests/test_tone.py
+@@ -0,0 +1,115 @@
++import unittest
++from dataclasses import replace
++
++from audigy_control.backend import MockBackend, MixerError
++from audigy_control.tone import (BASS, TREBLE, TONE_SWITCH, PRESETS,
++                                 TonePolicy)
++from audigy_control.tray_model import TrayState, build_menu, flatten
++
++
++class ToneTests(unittest.TestCase):
++    def setUp(self):
++        self.backend = MockBackend()
++        self.policy = TonePolicy(self.backend)
++
++    def test_read_only_startup(self):
++        self.assertEqual(self.policy.read().preset, "direct")
++        self.assertEqual(self.backend.writes, [])
++
++    def test_all_presets_stereo_switch_and_readback(self):
++        switch = self.backend.read(TONE_SWITCH)
++        self.backend.controls[TONE_SWITCH] = replace(switch, values=(0, 0))
++        for preset in PRESETS[1:]:
++            self.policy.apply(preset.key)
++            state = self.policy.read()
++            self.assertEqual(state.preset, preset.key)
++            self.assertEqual(state.switch.values, (1, 1))
++            self.assertEqual(state.bass.values, (preset.bass,) * 2)
++            self.assertEqual(state.treble.values, (preset.treble,) * 2)
++        self.policy.apply("direct")
++        state = self.policy.read()
++        self.assertEqual(state.switch.values, (0, 0))
++        self.assertEqual(state.bass.values, (28, 28))
++        self.assertEqual(state.treble.values, (25, 25))
++
++    def test_mono_switch_and_order(self):
++        self.backend.controls[TONE_SWITCH] = replace(
++            self.backend.read(TONE_SWITCH), values=(0,))
++        self.policy.apply("warm")
++        self.assertEqual(self.backend.writes, [
++            (BASS, (25, 25)), (TREBLE, (17, 17)), (TONE_SWITCH, (1,))
++        ])
++        self.backend.writes.clear()
++        self.policy.apply("bright")
++        self.assertEqual(self.backend.writes, [
++            (TONE_SWITCH, (0,)), (BASS, (18, 18)), (TREBLE, (27, 27)),
++            (TONE_SWITCH, (1,))
++        ])
++
++    def test_idempotent(self):
++        self.policy.apply("warm")
++        self.backend.writes.clear()
++        self.policy.apply("warm")
++        self.assertEqual(self.backend.writes, [])
++
++    def test_asymmetric_and_external_changes(self):
++        self.policy.apply("warm")
++        self.backend.write(BASS, (25, 20))
++        self.assertEqual(self.policy.read().preset, "custom")
++        self.backend.write(BASS, (25, 25))
++        self.assertEqual(self.policy.read().preset, "warm")
++        self.backend.controls[TONE_SWITCH] = replace(
++            self.backend.read(TONE_SWITCH), values=(1, 0))
++        self.assertEqual(self.policy.read().preset, "custom")
++
++    def test_locked_or_bad_range_or_missing_no_write(self):
++        bass = self.backend.read(BASS)
++        for changed in (replace(bass, writable=False), replace(bass, maximum=50),
++                        replace(bass, values=(20,))):
++            self.backend.controls[BASS] = changed
++            with self.assertRaises(MixerError):
++                self.policy.apply("warm")
++            self.assertEqual(self.backend.writes, [])
++        del self.backend.controls[BASS]
++        with self.assertRaises(MixerError):
++            self.policy.apply("warm")
++        self.assertEqual(self.backend.writes, [])
++
++    def test_failed_coefficients_leave_bypassed(self):
++        self.policy.apply("warm")
++        original = self.backend.write
++
++        def fail(name, values):
++            if name == TREBLE:
++                raise MixerError("write failed")
++            return original(name, values)
++
++        self.backend.write = fail
++        with self.assertRaises(MixerError):
++            self.policy.apply("bright")
++        self.assertEqual(self.backend.read(TONE_SWITCH).values, (0, 0))
++
++    def test_unknown_key(self):
++        with self.assertRaises(MixerError):
++            self.policy.apply("custom")
++        self.assertEqual(self.backend.writes, [])
++
++    def test_no_other_controls_touched(self):
++        before = dict(self.backend.controls)
++        self.policy.apply("loudness")
++        self.assertEqual({name for name in before if before[name] != self.backend.controls[name]},
++                         {TONE_SWITCH, BASS, TREBLE})
++
++    def test_tray_selection(self):
++        for preset in PRESETS:
++            index = {x.id: x for x in flatten(build_menu(
++                TrayState(tone=preset.key, tone_writable=True)))}
++            self.assertEqual([p.menu_id for p in PRESETS
++                              if index[p.menu_id].props["toggle-state"]], [preset.menu_id])
++        index = {x.id: x for x in flatten(build_menu(
++            TrayState(tone="custom", tone_writable=True)))}
++        self.assertEqual(index[57].props["toggle-state"], 1)
++        self.assertFalse(index[57].props["enabled"])
++        index = {x.id: x for x in flatten(build_menu(TrayState()))}
++        self.assertFalse(index[50].props["enabled"])
++        self.assertTrue(all(not index[p.menu_id].props["enabled"] for p in PRESETS))
+--- /dev/null
++++ b/docs/tone-presets.md
+@@ -0,0 +1,40 @@
++# Hardware tone presets
++
++Audigy Control's presets are community-defined starting points for the stock
++FX8010 bass and treble controls, not Creative factory EAX profiles.
++No software equalizer or new kernel patch is required.
++
++| Preset | Tone switch | Bass (L/R) | Treble (L/R) |
++| --- | --- | --- | --- |
++| Direct (bypass) | Off | Unchanged | Unchanged |
++| Centered | On | 20,20 | 20,20 |
++| Warm | On | 25,25 | 17,17 |
++| Bass boost | On | 30,30 | 20,20 |
++| Bright | On | 18,18 | 27,27 |
++| Bass and treble boost | On | 28,28 | 25,25 |
++
++The GUI displays signed steps relative to 20. The hardware control range
++is 0–40; the Audigy controls do not expose a calibrated dB TLV. Centered is
++not the same as bypass. The presets are defined in
++[audigy_control/tone.py](../audigy_control/tone.py).
++Choose a preset from the Tone page or the tray. Manual changes, including
++asymmetric channels, show as Custom unless they match a preset exactly.
++No settings are changed on launch. Direct retains both manual levels.
++
++The effect depends on the active DSP routing; IEC958 raw playback and
++other bypass paths may not be affected. Boost can clip full-scale audio
++inside the DSP, even if a later output attenuator is lowered. Use low listening
++levels and attenuate the source before the tone stage when testing.
++
++## Validation / contribution
++
++Run `python3 -m unittest discover -s tests -v` and
++`python3 -m audigy_control --mock`. On hardware, check
++`amixer -D hw:Audigy2 contents` for the switch and both stereo controls.
++Record card model, active ALSA/PipeWire profile, raw switch state, and
++listening/measurement results. Measurements of the actual frequency response
++are welcome; do not infer dB or crossover frequencies from raw steps alone.
++
++References:
++- https://docs.kernel.org/sound/cards/audigy-mixer.html
++- https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/pci/emu10k1/emufx.c
+--- a/README.md
++++ b/README.md
+@@ -285,6 +285,11 @@
+ expose a proven jack-presence control. PCM activity also does not prove that
+ a physical plug is present or that a physical connector is emitting sound.
+ 
++## Hardware tone presets
++
++See [hardware tone presets](docs/tone-presets.md) for the exact raw values,
++limitations and hardware validation instructions.
++
+ ## Publishing and Gentoo packaging
+ 
+ Project: https://gitlab.com/RosenAleksandrov/audigy-control

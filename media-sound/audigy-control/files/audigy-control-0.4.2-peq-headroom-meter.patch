@@ -1,0 +1,600 @@
+--- a/audigy_control/peq.py
++++ b/audigy_control/peq.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass, replace
++from functools import lru_cache
+ import cmath
+ import gettext
+ import json
+@@ -128,15 +129,77 @@
+     return kind, math.atan(math.sqrt(t2)) * 48000 / math.pi, 40 * math.log10(ratio), math.sqrt(d0 * d2) / (2 * d)
+ 
+ 
+-def peak_bound(v):
+-    """Conservative steady-state amplitude bound in dB (Q <= 1 shelves)."""
+-    kind, _, gain, q = decode_typed(v)
+-    if kind == "PK":
+-        return max(0, gain)
+-    # A shelf with Q <= 1/sqrt(2) is monotonic. Above this Q,
+-    # the normalized magnitude denominator is at least half the sum
+-    # of its squared endpoint terms: allow sqrt(2), rounded up in dB.
+-    return max(0, gain) + (3.02 if q > 1 / math.sqrt(2) else 0)
++HEADROOM_MARGIN_DB = 2.0
++
++
++def _prefix_magnitudes(vectors, f):
++    """Squared amplitude at each copied output of the FX8010 cascade."""
++    angle = 2 * math.pi * f / 48000
++    c, t = math.cos(angle), math.sin(angle)
++    value = 1.0
++    result = []
++    for b0, b1, b2, c1, c2 in vectors:
++        # Multiply numerator and denominator by z**-1. The squared
++        # real/imaginary terms avoid cancellation in expanded polynomials
++        # at DC/Nyquist and include the actual quantized coefficients.
++        numerator = (b1 + (b0 + b2)*c)**2 + ((b0-b2)*t)**2
++        denominator = (-c1 + (ONE-c2)*c)**2 + ((ONE+c2)*t)**2
++        value *= numerator / denominator
++        result.append(value)
++    return result
++
++
++@lru_cache(maxsize=128)
++def cascade_peak_db(vectors):
++    """Estimate the greatest steady-state gain at any enabled DSP stage.
++
++    Include both endpoints, dense linear/log grids (also near Nyquist),
++    each filter's decoded center and its adjacent linewidth region. Refine
++    the maximum for each prefix separately. This models sine-wave gain
++    from the DSP input, not fixed-point transients or upstream clipping.
++    Cache by the active vectors so hardware polling/preamp changes do
++    not repeatedly recompute the same response.
++    """
++    if not vectors:
++        return 0.0
++    fs = 48000
++    nyquist = fs / 2
++    frequencies = {nyquist * i / 4096 for i in range(4097)}
++    for i in range(1201):
++        f = .01 * (12000 / .01)**(i / 1200)
++        frequencies.add(f)
++        frequencies.add(nyquist - f)
++    for v in vectors:
++        kind, f, _, q = decode_typed(v)
++        frequencies.add(f)
++        for k in (-2, -1, -.5, -.125, .125, .5, 1, 2):
++            # Nearby points in the bilinear frequency domain; remain
++            # useful for narrow high-Q peaks or filters near Nyquist.
++            t = math.tan(math.pi * f / fs) * math.exp(k / max(q, 1))
++            frequencies.add(fs / math.pi * math.atan(t))
++    points = sorted(f for f in frequencies if 0 <= f <= nyquist)
++    best = [0.0] * len(vectors)
++    indices = [0] * len(vectors)
++    for i, f in enumerate(points):
++        for j, value in enumerate(_prefix_magnitudes(vectors, f)):
++            if value > best[j]:
++                best[j], indices[j] = value, i
++    # Refine each sampled maximum in its local bracket. The extra margin
++    # allows for finite resolution; this is not a rigorous global bound.
++    for j, i in enumerate(indices):
++        if i == 0 or i == len(points) - 1:
++            continue
++        a, b = points[i-1], points[i+1]
++        for _ in range(24):
++            x, y = (2*a+b)/3, (a+2*b)/3
++            u = _prefix_magnitudes(vectors[:j+1], x)[-1]
++            v = _prefix_magnitudes(vectors[:j+1], y)[-1]
++            best[j] = max(best[j], u, v)
++            if u < v:
++                a = x
++            else:
++                b = y
++    return 10 * math.log10(max(1.0, *best))
+ 
+ 
+ def decode(v):
+@@ -202,10 +265,14 @@
+ 
+     @property
+     def recommended_db(self):
+-        # Sum bounds for individual stages, including possible shelf
+-        # overshoot, plus 3 dB reserve. Not a transient-clipping guarantee.
+-        boost = sum(peak_bound(b.vector) for b in self.bands if b.enabled)
+-        return -math.ceil(boost + 3 - 1e-6) if boost > 0.001 else 0
++        boost = self.peak_db
++        # Round attenuation upwards to half a dB. Unlike a sum of all
++        # boosts, this respects their frequency and cascade order.
++        return -math.ceil((boost + HEADROOM_MARGIN_DB - .01)*2)/2 if boost > .001 else 0
++
++    @property
++    def peak_db(self):
++        return cascade_peak_db(tuple(b.vector for b in self.bands if b.enabled))
+ 
+     def with_headroom(self):
+         return replace(self, preamp=min(self.preamp, preamp_value(self.recommended_db)))
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -188,12 +188,12 @@
+         self.preamp.connect("value-changed", self.preamp_changed)
+ 
+         row = Adw.ActionRow(title=_("Automatic headroom"),
+-                            subtitle=_("Lower the preamp before boosting a band"))
+-        self.auto = Gtk.Switch(active=True)
++                            subtitle=_("Estimate the loudest DSP stage, with a 2 dB reserve"))
++        self.auto = Gtk.Switch(active=window.peq_auto_value)
+         suffix(row, self.auto)
+         row.set_activatable_widget(self.auto)
+         group.add(row)
+-        self.auto.connect("notify::active", lambda *_: self.update_headroom())
++        self.auto.connect("notify::active", self.auto_changed)
+         self.headroom = label("")
+         self.headroom.add_css_class("dim-label")
+         self.headroom.set_margin_top(5)
+@@ -375,9 +375,11 @@
+         recommended = profile.recommended_db
+         db = preamp_db(profile.preamp)
+         self.headroom.set_text(
+-            (_("Suggested preamp: %+.1f dB · reduce further if clipping occurs.") % recommended)
++            (_("DSP stage peak: +%.1f dB · suggested preamp: %+.1f dB · reduce further if distortion occurs.")
++             % (profile.peak_db, recommended))
+             if db <= recommended + .01 else
+-            (_("Suggested preamp: %+.1f dB · boost may clip at the current level.") % recommended))
++            (_("DSP stage peak: +%.1f dB · suggested preamp: %+.1f dB · clipping is possible.")
++             % (profile.peak_db, recommended)))
+         self.headroom.remove_css_class("warning")
+         if db > recommended + .01:
+             self.headroom.add_css_class("warning")
+@@ -399,6 +401,19 @@
+             if i == index:
+                 select.add_css_class("suggested-action")
+         self.update_graph()
++
++    def auto_changed(self, widget, _param):
++        enabled = widget.get_active()
++        self.window.peq_auto_value = enabled
++        settings = self.window.settings
++        if settings and settings.get_property("settings-schema").has_key("peq-auto-headroom"):
++            settings.set_boolean("peq-auto-headroom", enabled)
++        self.update_headroom()
++        # Explicit enabling may lower an unsafe preamp; never raise it.
++        # Construction and refresh remain read-only.
++        if (enabled and not self.blocked() and self.state.writable and
++                preamp_db(self.state.profile.preamp) > self.state.profile.recommended_db + .01):
++            self.run(lambda: self.policy.set_preamp(self.state.profile.recommended_db))
+ 
+     def master_changed(self, widget, _param):
+         if not self.blocked():
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -335,6 +335,9 @@
+         self.main.set_vexpand(True)
+         shell.append(self.main)
+         self.exclusive_value = self.settings.get_boolean("exclusive-outputs") if self.settings else False
++        self.peq_auto_value = (self.settings.get_boolean("peq-auto-headroom")
++                               if self.settings and self.settings.get_property(
++                                   "settings-schema").has_key("peq-auto-headroom") else True)
+         self.reload()
+         self.timer = GLib.timeout_add(850, self.periodic_refresh)
+         if self.geometry.maximized:
+--- a/audigy_control/meter.py
++++ b/audigy_control/meter.py
+@@ -1,11 +1,19 @@
+ """Opt-in live PCM meters: at most one short display frame in memory."""
+ from __future__ import annotations
+ import array
++import gettext
++import json
++import os
+ import subprocess
+ import sys
+ import threading
+ import time
+-
++import uuid
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++METER_APP = "Audigy Control meter"
++METER_TOKEN = "audigy-control.meter-token"
+ SCOPE_RATE = 48000
+ SCOPE_SAMPLES = 960  # last 20 ms of each 50 ms stereo buffer
+ 
+@@ -37,6 +45,93 @@
+ 
+ 
+ EMPTY_FRAME = ((), (), 0.0, 0.0)
++
++
++def find_meter_stream(outputs, token, pid, media):
++    """Match only this parec instance, never another recording stream."""
++    if not isinstance(outputs, list):
++        raise RuntimeError(_("Could not identify the meter stream."))
++    matches = []
++    for output in outputs:
++        if not isinstance(output, dict):
++            continue
++        props = output.get("properties") or {}
++        if not isinstance(props, dict):
++            continue
++        if (props.get("application.name") != METER_APP or
++                props.get("media.name") != media):
++            continue
++        tag = props.get(METER_TOKEN)
++        # Some Pulse-compatible servers may omit an unknown property.
++        # Fall back only to the exact child PID, never to the app name alone.
++        if tag == token or (not tag and str(props.get("application.process.id")) == str(pid)):
++            matches.append(output)
++    if len(matches) > 1:
++        raise RuntimeError(_("Ambiguous meter stream identity."))
++    return matches[0] if matches else None
++
++
++def normalize_meter(proc, token, media, source, active, runner=subprocess.run):
++    """Restore unity and unmute on the private recorder, not on its source.
++
++    Return False if cancelled before setup. Never change device/sink volume
++    or another recording app. Verify that the recorder is connected to its
++    requested source before consuming its PCM.
++    """
++    env = dict(os.environ, LC_ALL="C")
++
++    def running():
++        return active() and proc.poll() is None
++
++    def pactl(*args, json_output=False):
++        cmd = ["pactl", "--client-name=Audigy Control"]
++        if json_output:
++            cmd.append("--format=json")
++        result = runner(cmd + list(map(str, args)), env=env, capture_output=True,
++                        text=True, timeout=1.5, check=True)
++        return json.loads(result.stdout) if json_output else None
++
++    deadline = time.monotonic() + 3
++    while running() and time.monotonic() < deadline:
++        outputs = pactl("list", "source-outputs", json_output=True)
++        obj = find_meter_stream(outputs, token, proc.pid, media)
++        if obj is None:
++            time.sleep(.06)
++            continue
++        sources = pactl("list", "sources", json_output=True)
++        expected = next((str(s["index"]) for s in sources if s.get("name") == source), None)
++        if expected is None or str(obj.get("source")) != expected:
++            raise RuntimeError(_("Meter is not connected to the selected source."))
++        ident = int(obj["index"])
++        volume = obj.get("volume") or {}
++        normal = bool(volume) and all(str(ch.get("value")) == "65536" for ch in volume.values())
++        if not running():
++            return False
++        if not normal:
++            pactl("set-source-output-volume", ident, "100%")
++        if not running():
++            return False
++        if obj.get("mute"):
++            pactl("set-source-output-mute", ident, 0)
++        if not running():
++            return False
++        # Read back the same stream rather than silently accepting a
++        # restored zero gain or a concurrent routing/stream change.
++        for _attempt in range(6):
++            if not running():
++                return False
++            outputs = pactl("list", "source-outputs", json_output=True)
++            actual = find_meter_stream(outputs, token, proc.pid, media)
++            if actual and str(actual.get("source")) == expected:
++                volume = actual.get("volume") or {}
++                if (not actual.get("mute") and volume and
++                        all(str(ch.get("value")) == "65536" for ch in volume.values())):
++                    return True
++            time.sleep(.06)
++        raise RuntimeError(_("Could not set the meter stream to unity gain."))
++    if not running():
++        return False
++    raise RuntimeError(_("Could not identify the meter stream."))
+ 
+ 
+ class PeakMeter:
+@@ -68,15 +163,18 @@
+         with self.lock:
+             gen = self.generation
+         rate = SCOPE_RATE if waveform else 16000
+-        cmd = ["parec", "--client-name=Audigy Control meter",
+-               "--stream-name=" + ("Stereo waveform" if waveform else "Peak meter"),
++        token = uuid.uuid4().hex
++        media = "Stereo waveform" if waveform else "Peak meter"
++        cmd = ["parec", "--client-name=" + METER_APP,
++               "--stream-name=" + media, "--property=" + METER_TOKEN + "=" + token,
+                "--raw", "--format=s16le", "--rate=" + str(rate), "--channels=2",
+                "--latency-msec=80", "--device=" + source]
+         if stream is not None:
+             cmd.append("--monitor-stream=" + str(int(stream)))
+-        threading.Thread(target=self._read, args=(cmd, gen, rate, waveform), daemon=True).start()
+-
+-    def _read(self, cmd, gen, rate, waveform):
++        threading.Thread(target=self._read,
++                         args=(cmd, gen, rate, waveform, token, media, source), daemon=True).start()
++
++    def _read(self, cmd, gen, rate, waveform, token, media, source):
+         proc = None
+         error = ""
+         try:
+@@ -85,10 +183,16 @@
+                 if gen != self.generation:
+                     return
+                 self.process = proc
++            def active():
++                with self.lock:
++                    return gen == self.generation and self.process is proc
++            if not normalize_meter(proc, token, media, source, active):
++                error = _("Meter stream ended or unavailable")
++                return
+             while True:
+                 data = proc.stdout.read(rate // 20 * 4)  # 50 ms of stereo S16LE
+                 if not data:
+-                    error = "Meter stream ended or unavailable"
++                    error = _("Meter stream ended or unavailable")
+                     break
+                 frame = stereo_frame(data) if waveform else EMPTY_FRAME
+                 value = max(frame[2:]) if waveform else peak_pcm(data)
+@@ -98,7 +202,7 @@
+                     self.value = value
+                     self.frame = frame
+                     self.updated = time.monotonic()
+-        except OSError as exc:
++        except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+             error = str(exc)
+         finally:
+             if proc is not None:
+--- a/data/io.github.roko.AudigyControl.gschema.xml
++++ b/data/io.github.roko.AudigyControl.gschema.xml
+@@ -9,6 +9,10 @@
+       <default>true</default>
+       <summary>Keep Audigy Control running in the tray after closing its window</summary>
+     </key>
++    <key name="peq-auto-headroom" type="b">
++      <default>true</default>
++      <summary>Automatically reserve PEQ input headroom based on the cascade peak</summary>
++    </key>
+     <key name="window-width" type="i">
+       <range min="420" max="4096"/>
+       <default>900</default>
+--- a/tests/test_peq.py
++++ b/tests/test_peq.py
+@@ -8,7 +8,8 @@
+ from audigy_control.peq import (Band, Profile, ProfileStore, PeqPolicy, FREQUENCIES,
+                                 PRESETS, MASTER, PREAMP, UNITY, band_name, coefficients,
+                                 decode, decode_typed, filter_kind, flat_profile, preamp_value,
+-                                preamp_db, valid, SHELVES, HEADPHONE_PRESETS, matching_profile)
++                                preamp_db, valid, SHELVES, HEADPHONE_PRESETS, matching_profile,
++                                cascade_peak_db)
+ from audigy_control.peq_graph import plot_for, frequency_samples
+ 
+ 
+@@ -53,7 +54,7 @@
+             (band_name(7,"Coefficients"),boost.vector),
+             (band_name(7,"Switch"),(1,))])
+         preamp = self.policy.read().profile.preamp
+-        self.assertLessEqual(preamp_db(preamp), -8.99)
++        self.assertLessEqual(preamp_db(preamp), -7.99)
+         self.policy.set_band_enabled(7, False)
+         self.assertEqual(self.backend.writes[-1], (band_name(7,"Switch"),(0,)))
+         self.assertEqual(self.policy.read().profile.preamp, preamp)
+@@ -77,7 +78,7 @@
+         self.policy.set_preamp(-12)
+         self.assertAlmostEqual(preamp_db(self.policy.read().profile.preamp),-12,places=5)
+         self.policy.set_preamp(0)
+-        self.assertLessEqual(preamp_db(self.policy.read().profile.preamp),-8.99)
++        self.assertLessEqual(preamp_db(self.policy.read().profile.preamp),-7.99)
+ 
+     def test_apply_preserves_master_and_only_peq(self):
+         original = dict(self.backend.controls)
+@@ -254,6 +255,48 @@
+             self.assertEqual(matching_profile(p, list(store.load().values())), (1, False))
+ 
+ 
++    def test_prefix_headroom_not_just_final_curve(self):
++        boost = Band.from_params(1000, 8, 1, True)
++        cut = Band.from_params(1000, -8, 1, True)
++        flat = flat_profile()
++        p = replace(flat, bands=(boost, cut) + flat.bands[2:])
++        self.assertAlmostEqual(p.response_db(1000, False), 0, places=4)
++        self.assertAlmostEqual(p.peak_db, 8, places=3)
++        self.assertEqual(p.recommended_db, -10)
++        reverse = replace(p, bands=(cut, boost) + flat.bands[2:])
++        self.assertEqual(reverse.recommended_db, 0)
++        self.assertEqual(flat.recommended_db, 0)
++        self.assertEqual(replace(p, bands=(replace(boost, enabled=False), cut)
++                                  + flat.bands[2:]).recommended_db, 0)
++
++    def test_dt990_reduced_headroom_and_cache(self):
++        for (_, _, profile), expected in zip(HEADPHONE_PRESETS, (-7, -7, -10)):
++            self.assertEqual(profile.recommended_db, expected)
++            self.assertLessEqual(profile.peak_db + expected, -1.9)
++            # Changing preamp alone must not trigger a recompute.
++            before = cascade_peak_db.cache_info().hits
++            self.assertEqual(replace(profile, preamp=preamp_value(-20)).recommended_db,
++                             expected)
++            self.assertGreater(cascade_peak_db.cache_info().hits, before)
++            self.policy.apply(profile)
++            self.assertAlmostEqual(preamp_db(self.policy.read().profile.preamp),
++                                   expected, places=5)
++        self.policy.apply(HEADPHONE_PRESETS[-1][2], auto=False)
++        self.assertAlmostEqual(preamp_db(self.policy.read().profile.preamp), -4, places=5)
++
++    def test_narrow_peaks_and_shelf_endpoints(self):
++        flat = flat_profile()
++        cases = (
++            (Band.from_params(45, 5, .7, True, "LS"), 5),
++            (Band.from_params(19000, 5, .7, True, "HS"), 5),
++            (Band.from_params(171.23, 9, 10, True), 9),
++        )
++        for band, expected in cases:
++            p = replace(flat, bands=(band,) + flat.bands[1:])
++            self.assertAlmostEqual(p.peak_db, expected, delta=.01)
++            self.assertEqual(p.recommended_db, -expected - 2)
++
++
+ class CairoGraphTests(unittest.TestCase):
+     def test_draw_at_multiple_widths(self):
+         try:
+--- a/tests/test_scope.py
++++ b/tests/test_scope.py
+@@ -1,9 +1,13 @@
+ import math
++import json
++from types import SimpleNamespace
+ import struct
+ import time
+ import unittest
+ from dataclasses import replace
+-from audigy_control.meter import EMPTY_FRAME, PeakMeter, stereo_frame, peak_pcm, SCOPE_SAMPLES
++from audigy_control.meter import (EMPTY_FRAME, PeakMeter, stereo_frame, peak_pcm,
++                                   SCOPE_SAMPLES, find_meter_stream, normalize_meter,
++                                   METER_APP, METER_TOKEN)
+ from audigy_control.scope_graph import dbfs, mock_frame, draw_wave
+ from audigy_control.system_audio import MockPulseBackend, Snapshot, audigy_monitors, parse_endpoint
+ 
+@@ -39,6 +43,58 @@
+         self.assertEqual(meter.frame, EMPTY_FRAME)
+         self.assertEqual(meter.read_stereo(), (EMPTY_FRAME, ""))
+         self.assertEqual(meter.read(), (0, ""))
++
++    def test_private_stream_identity_and_normalization(self):
++        media = "Stereo waveform"
++        ours = {"index": 1732, "source": 78, "mute": True,
++                "volume": {c: {"value": 0} for c in ("front-left", "front-right")},
++                "properties": {"application.name": METER_APP, "media.name": media,
++                               METER_TOKEN: "abc", "application.process.id": "5"}}
++        another = dict(ours, index=1733,
++                       properties=dict(ours["properties"], **{METER_TOKEN: "other"}))
++        unrelated = {"index": 47, "source": 98, "properties": {"media.name": "DeepFilter"}}
++        self.assertIs(find_meter_stream([unrelated, another, ours], "abc", 5, media), ours)
++        no_token = dict(ours, properties={k: v for k, v in ours["properties"].items()
++                                         if k != METER_TOKEN})
++        self.assertIs(find_meter_stream([no_token], "abc", 5, media), no_token)
++        self.assertIsNone(find_meter_stream([no_token, another], "abc", 9, media))
++        with self.assertRaises(RuntimeError):
++            find_meter_stream([ours, dict(ours, index=9)], "abc", 5, media)
++
++        calls = []
++        def run(cmd, **kwargs):
++            calls.append(cmd)
++            if cmd[-2:] == ["list", "source-outputs"]:
++                return SimpleNamespace(stdout=json.dumps([unrelated, another, ours]))
++            if cmd[-2:] == ["list", "sources"]:
++                return SimpleNamespace(stdout=json.dumps([
++                    {"name": "audigy.monitor", "index": 78}, {"name": "mic", "index": 98}]))
++            if cmd[-3:] == ["set-source-output-volume", "1732", "100%"]:
++                ours["volume"] = {c: {"value": 65536} for c in ours["volume"]}
++            elif cmd[-3:] == ["set-source-output-mute", "1732", "0"]:
++                ours["mute"] = False
++            else:
++                self.fail(f"unexpected command: {cmd}")
++            return SimpleNamespace(stdout="")
++        proc = SimpleNamespace(pid=5, poll=lambda: None)
++        self.assertTrue(normalize_meter(proc, "abc", media, "audigy.monitor", lambda: True, run))
++        self.assertFalse(ours["mute"])
++        self.assertTrue(another["mute"])
++        self.assertTrue(all(c["value"] == 65536 for c in ours["volume"].values()))
++        self.assertTrue(any("set-source-output-volume" in x for x in calls))
++        self.assertTrue(any("set-source-output-mute" in x for x in calls))
++        calls.clear()
++        self.assertTrue(normalize_meter(proc, "abc", media, "audigy.monitor", lambda: True, run))
++        self.assertFalse(any("set-source-output-volume" in x or "set-source-output-mute" in x
++                             for x in calls))
++        calls.clear()
++        with self.assertRaises(RuntimeError):
++            normalize_meter(proc, "abc", media, "mic", lambda: True, run)
++        self.assertFalse(any("set-source-output-volume" in x or "set-source-output-mute" in x
++                             for x in calls))
++        calls.clear()
++        self.assertFalse(normalize_meter(proc, "abc", media, "audigy.monitor", lambda: False, run))
++        self.assertFalse(calls)
+ 
+     def test_mock_stereo_display(self):
+         l, r, lp, rp = mock_frame(0)
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -824,3 +824,27 @@
+ 
+ msgid "%s · adjusted preamp"
+ msgstr "%s · променено предусилване"
++
++msgid "Estimate the loudest DSP stage, with a 2 dB reserve"
++msgstr "Оценка на най-силната DSP стъпка с резерв от 2 dB"
++
++msgid "DSP stage peak: +%.1f dB · suggested preamp: %+.1f dB · reduce further if distortion occurs."
++msgstr "Пик на DSP стъпка: +%.1f dB · препоръчано предусилване: %+.1f dB · намалете още при изкривяване."
++
++msgid "DSP stage peak: +%.1f dB · suggested preamp: %+.1f dB · clipping is possible."
++msgstr "Пик на DSP стъпка: +%.1f dB · препоръчано предусилване: %+.1f dB · възможно е изрязване на сигнала."
++
++msgid "Ambiguous meter stream identity."
++msgstr "Измервателният поток не може да бъде еднозначно разпознат."
++
++msgid "Meter is not connected to the selected source."
++msgstr "Измервателният поток не е свързан към избрания източник."
++
++msgid "Could not set the meter stream to unity gain."
++msgstr "Неуспешно задаване на единично усилване на измервателния поток."
++
++msgid "Could not identify the meter stream."
++msgstr "Неуспешно разпознаване на измервателния поток."
++
++msgid "Meter stream ended or unavailable"
++msgstr "Измервателният поток е приключил или не е наличен"
+--- a/po/POTFILES
++++ b/po/POTFILES
+@@ -7,3 +7,4 @@
+ audigy_control/tone.py
+ audigy_control/peq.py
+ audigy_control/peq_ui.py
++audigy_control/meter.py
+--- a/po/POTFILES.in
++++ b/po/POTFILES.in
+@@ -1 +1,2 @@
+ audigy_control/scope_ui.py
++audigy_control/meter.py
+--- a/docs/peq.md
++++ b/docs/peq.md
+@@ -36,13 +36,20 @@
+   flat. This is a model of the PEQ stage, not of the entire sound card.
+ - Typing or stepping controls changes one band; use its switch to enable
+   or bypass it. External changes are reflected on refresh.
+-- Automatic headroom defaults on. An edit that may boost the signal
+-  first lowers the preamp, using the sum of individual band gain bounds (including possible
+-  shelf overshoot) plus a 3 dB reserve as a conservative estimate. The app does not
+-  automatically raise preamp when reducing or bypassing individual
+-  bands. Explicit profile application can set the stored preamp.
+-  This cannot guarantee that extreme transients never clip and cannot
+-  repair upstream clipping from the stock mixer/tone stage.
++- Automatic headroom defaults on and its setting is remembered. The
++  application estimates the largest steady-state peak of **each enabled
++  prefix** of the real quantized DSP cascade, including DC and Nyquist,
++  then reserves a further 2 dB. Unlike adding every positive gain, this
++  takes the filter frequencies, overlapping cuts and order into account.
++  It never automatically raises preamp on individual band edits.
++  Explicit profile application can set the stored preamp, subject to the
++  automatic reserve. Disable automatic reserve to apply the original
++  preamp exactly. For supplied DT 990 old/new/custom profiles the
++  calculated recommendations are approximately -7/-7/-10 dB.
++  This is a sampled steady-state estimate, not protection against all
++  fixed-point transients or upstream clipping. If distortion persists,
++  reduce preamp further. With automatic reserve enabled, reducing the
++  preamp manually is always allowed.
+ - Presets are original starting points, not Creative factory settings
+   or calibrated speaker/headphone corrections. The three full DT 990
+   examples use the supplied old/new earpad and custom parameters,
+@@ -93,6 +100,9 @@
+ metadata), never the default microphone. Each channel has a fixed ±1 PCM
+ scale, a 20 ms trace sampled at 48 kHz, and a peak level in dBFS. Ordinary
+ audio will not look like a pure sine wave. PCM is not written to disk.
+-Switching pages, hiding or closing the window, rescanning or losing the
+-monitor stops capture. No measurement starts automatically. Mock mode
++Before capture, the app verifies the requested recording source and
++normalizes only its private temporary recording stream to 100% and
++unmuted. It never changes the device volume or other apps. This avoids
++stream-restore leaving the meter silent at startup. Switching pages,
++hiding or closing the window, rescanning or losing the monitor stops capture. No measurement starts automatically. Mock mode
+ shows independent labeled synthetic traces and does not open audio devices.

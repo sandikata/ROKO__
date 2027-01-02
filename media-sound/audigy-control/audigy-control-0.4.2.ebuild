@@ -23,6 +23,7 @@ RDEPEND="
 	${PYTHON_DEPS}
 	$(python_gen_cond_dep '
 		dev-python/pygobject[${PYTHON_USEDEP}]
+	    dev-python/pycairo[${PYTHON_USEDEP}]
 	')
 	>=gui-libs/gtk-4.6:4[introspection]
 	>=gui-libs/libadwaita-1.2:1[introspection]
@@ -41,10 +42,20 @@ BDEPEND="
 DOCS=( README.md CHANGELOG.md VALIDATION.md )
 
 PATCHES=(
-	"${FILESDIR}/${P}-tray-hotkeys.patch"
-	"${FILESDIR}/${P}-pipewire-null-labels.patch"
-	"${FILESDIR}/${P}-global-shortcut-editor.patch"
-	"${FILESDIR}/${P}-pipewire-port-labels.patch"
+    "${FILESDIR}/${P}-tray-hotkeys.patch"
+    "${FILESDIR}/${P}-pipewire-null-labels.patch"
+    "${FILESDIR}/${P}-global-shortcut-editor.patch"
+    "${FILESDIR}/${P}-pipewire-port-labels.patch"
+    "${FILESDIR}/${P}-responsive-layout.patch"
+	"${FILESDIR}/${P}-tone-presets.patch"
+	"${FILESDIR}/${P}-hardware-peq.patch"
+	"${FILESDIR}/${P}-stereo-waveform.patch"
+	"${FILESDIR}/${P}-dynamic-dropdowns.patch"
+	"${FILESDIR}/${P}-peq-band-layout.patch"
+	"${FILESDIR}/${P}-peq-shelves-profiles.patch"
+	"${FILESDIR}/${P}-peq-headroom-meter.patch"
+	"${FILESDIR}/${P}-output-gain-profiles.patch"
+	"${FILESDIR}/${P}-master-profiles-aligned-sliders.patch"
 )
 
 src_configure() {

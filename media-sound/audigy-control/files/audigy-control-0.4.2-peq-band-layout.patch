@@ -1,0 +1,62 @@
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -208,7 +208,7 @@
+             graph_group.add(self.curve_label)
+         self.body.append(graph_group)
+ 
+-        band_group = Adw.PreferencesGroup(title=_("Manual bands"))
++        band_group = self.band_group = Adw.PreferencesGroup(title=_("Manual bands"))
+         band_group.set_description(_("Each band has its own frequency, gain, Q and bypass."))
+         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         card.add_css_class("card")
+@@ -243,7 +243,7 @@
+         band_group.add(card)
+         self.body.append(band_group)
+ 
+-        profiles = Adw.PreferencesGroup(title=_("PEQ presets and profiles"),
++        profiles = self.profiles_group = Adw.PreferencesGroup(title=_("PEQ presets and profiles"),
+             description=_("Original starting points, not Creative factory presets. Applying a profile keeps the global PEQ switch unchanged."))
+         self.profile_row = readable_choice(Adw.ComboRow(title=_("Preset or saved profile")))
+         profiles.add(self.profile_row)
+@@ -266,7 +266,7 @@
+         save.connect("clicked", self.save_profile)
+         suffix(save_row, save)
+         profiles.add(save_row)
+-        self.body.insert_child_after(profiles, graph_group)
++        self.body.append(profiles)
+ 
+         self.reload_profiles()
+         self.select_band(0)
+--- a/audigy_control/scope_ui.py
++++ b/audigy_control/scope_ui.py
+@@ -84,7 +84,7 @@
+         footer.add_css_class("caption")
+         content.append(footer)
+         self.group.add(card)
+-        panel.body.insert_child_after(self.group, panel.graph_group)
++        panel.body.insert_child_after(self.group, panel.band_group)
+ 
+     def selected(self):
+         index = self.source.get_selected()
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -758,7 +758,10 @@
+                     assert abs(peq.policy.read().profile.bands[3].params[0] - 300) < .02
+                     peq.master.set_active(False)
+                     pages = window.system_pages
++                    assert peq.graph_group.get_next_sibling() == peq.band_group
+                     if pages.scope:
++                        assert peq.band_group.get_next_sibling() == pages.scope.group
++                        assert pages.scope.group.get_next_sibling() == peq.profiles_group
+                         pages.render(pages.backend.snapshot())
+                         assert pages.scope.selected() is not None
+                         pages.scope.clicked()
+@@ -769,6 +772,8 @@
+                         window.stack.set_visible_child_name("streams")
+                         assert not pages.scope.active and pages.meter_key is None
+                         assert not pages.scope.waves[0].samples
++                    else:
++                        assert peq.band_group.get_next_sibling() == peq.profiles_group
+                 except Exception:
+                     import traceback
+                     traceback.print_exc()

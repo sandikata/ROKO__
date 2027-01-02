@@ -1,0 +1,1562 @@
+--- a/audigy_control/backend.py
++++ b/audigy_control/backend.py
+@@ -259,6 +259,16 @@
+         add("Mic Select", ENUMERATED, 1, (0,), choices=("Mic1", "Mic2"))
+         add("IEC958 Optical Raw Playback Switch", BOOLEAN, 1, (1, 1), False)
+ 
++        # Match the experimental 0005 kernel ABI, including signed vectors.
++        from .peq import MASTER, PREAMP, UNITY, band_name, flat_profile
++        add(MASTER, BOOLEAN, 1, (0,))
++        self.controls[PREAMP] = Control(PREAMP, INTEGER, -1, UNITY, (UNITY,), True)
++        for i, band in enumerate(flat_profile().bands):
++            name = band_name(i, "Coefficients")
++            self.controls[name] = Control(name, INTEGER, -(1 << 31), UNITY,
++                                          band.vector, True)
++            add(band_name(i, "Switch"), BOOLEAN, 1, (0,))
++
+     def close(self):
+         pass
+ 
+--- /dev/null
++++ b/audigy_control/peq.py
+@@ -0,0 +1,378 @@
++"""SB1550 ten-band PEQ: pure filter math, ALSA policy, local profiles."""
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++import cmath
++import gettext
++import json
++import math
++import os
++from pathlib import Path
++import tempfile
++
++from .backend import BOOLEAN, INTEGER, MixerError
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++ONE = 1 << 30
++UNITY = (1 << 31) - 1
++FREQUENCIES = (31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
++MASTER = "PEQ Playback Switch"
++PREAMP = "PEQ Preamp"
++MIN_DB = -140.0
++PROFILE_LIMIT = 128
++
++
++def band_name(index, suffix):
++    return f"PEQ Band {index + 1} {suffix}"
++
++
++def valid(v):
++    if not isinstance(v, (list, tuple)) or len(v) != 5 or any(
++            type(x) is not int or not -(1 << 31) <= x <= UNITY for x in v):
++        return False
++    b0, b1, b2, c1, c2 = v
++    num, den = b0 - b2, ONE + c2
++    return (min(den, ONE - c2, ONE - c1 - c2, ONE + c1 - c2) > 1024
++            and b1 + c1 == 0 and abs(b0 + b2 - (ONE - c2)) <= 2
++            and num > 0 and num * 4 >= den and num <= den * 4)
++
++
++def coefficients(frequency, gain, q):
++    """Normalized RBJ peaking EQ, Fx8010 Q2.30 (48 kHz)."""
++    if not (20 <= frequency <= 20000 and -12 <= gain <= 12 and 0.1 <= q <= 10):
++        raise MixerError(_("Frequency, gain or Q is outside the PEQ limits."))
++    a = 10 ** (gain / 40)
++    w = 2 * math.pi * frequency / 48000
++    alpha = math.sin(w) / (2 * q)
++    a0 = 1 + alpha / a
++    v = tuple(round(x / a0 * ONE) for x in (
++        1 + alpha * a, -2 * math.cos(w), 1 - alpha * a,
++        2 * math.cos(w), -1 + alpha / a,
++    ))
++    if not valid(v):
++        raise MixerError(_("This filter exceeds the Q2.30 coefficient limits. Reduce gain or change Q."))
++    return v
++
++
++def decode(v):
++    if not valid(v):
++        raise MixerError(_("Invalid hardware PEQ coefficients."))
++    b0, b1, b2, c1, c2 = v
++    ratio = (b0 - b2) / (ONE + c2)
++    a = math.sqrt(ratio)
++    w = math.acos(c1 / (ONE - c2))
++    alpha = a * (ONE + c2) / (ONE - c2)
++    return w * 48000 / (2 * math.pi), 20 * math.log10(ratio), math.sin(w) / (2 * alpha)
++
++
++def preamp_value(db):
++    if not MIN_DB <= db <= 0:
++        raise MixerError(_("Preamp must be between −140 and 0 dB."))
++    return round((1 << 31) * 10 ** (db / 20)) - 1
++
++
++def preamp_db(value):
++    return 20 * math.log10((value + 1) / (1 << 31)) if value >= 0 else -math.inf
++
++
++@dataclass(frozen=True)
++class Band:
++    vector: tuple[int, ...]
++    enabled: bool = False
++
++    @property
++    def params(self):
++        return decode(self.vector)
++
++    @classmethod
++    def from_params(cls, frequency, gain=0, q=1, enabled=False):
++        return cls(coefficients(frequency, gain, q), bool(enabled))
++
++    def editable(self):
++        f, g, q = self.params
++        # Allow minute rounding errors near an exact boundary.
++        return 19.99 <= f <= 20000.01 and -12.0001 <= g <= 12.0001 and 0.0999 <= q <= 10.001
++
++    def response_db(self, z):
++        b0, b1, b2, c1, c2 = (v / ONE for v in self.vector)
++        return 20 * math.log10(max(1e-30, abs(
++            (b0 + b1*z + b2*z*z) / (1 - c1*z - c2*z*z))))
++
++
++@dataclass(frozen=True)
++class Profile:
++    bands: tuple[Band, ...]
++    preamp: int = UNITY
++
++    def validate(self):
++        if (len(self.bands) != len(FREQUENCIES)
++                or type(self.preamp) is not int or not -1 <= self.preamp <= UNITY
++                or any(not isinstance(b, Band) or type(b.enabled) is not bool
++                       or not valid(b.vector) for b in self.bands)):
++            raise MixerError(_("Invalid PEQ profile."))
++        return self
++
++    @property
++    def recommended_db(self):
++        # Sum of positive center gains + 3 dB reserve: a conservative
++        # steady-state estimate, not protection against all transients.
++        boost = sum(max(0.0, b.params[1]) for b in self.bands if b.enabled)
++        return -math.ceil(boost + 3 - 1e-6) if boost > 0.001 else 0
++
++    def with_headroom(self):
++        return replace(self, preamp=min(self.preamp, preamp_value(self.recommended_db)))
++
++    def response_db(self, frequency, include_preamp=True):
++        z = cmath.exp(-2j * math.pi * frequency / 48000)
++        db = sum(b.response_db(z) for b in self.bands if b.enabled)
++        return db + preamp_db(self.preamp) if include_preamp else db
++
++    def to_json(self):
++        return {"preamp": self.preamp,
++                "bands": [{"enabled": b.enabled, "coefficients": list(b.vector)}
++                          for b in self.bands]}
++
++    @classmethod
++    def from_json(cls, raw):
++        if (not isinstance(raw, dict) or not isinstance(raw.get("bands"), list)
++                or len(raw["bands"]) != len(FREQUENCIES)):
++            raise MixerError(_("Invalid PEQ profile."))
++        bands = []
++        for b in raw["bands"]:
++            if (not isinstance(b, dict) or not isinstance(b.get("coefficients"), list)
++                    or type(b.get("enabled")) is not bool or not valid(b["coefficients"])):
++                raise MixerError(_("Invalid PEQ profile."))
++            bands.append(Band(tuple(b["coefficients"]), b["enabled"]))
++        return cls(tuple(bands), raw.get("preamp")).validate()
++
++
++def flat_profile():
++    return Profile(tuple(Band.from_params(f) for f in FREQUENCIES))
++
++
++def preset(*filters):
++    bands = list(flat_profile().bands)
++    for index, frequency, gain, q in filters:
++        bands[index] = Band.from_params(frequency, gain, q, True)
++    return Profile(tuple(bands)).with_headroom()
++
++
++# Original, moderate starting points. Not factory or speaker measurements.
++PRESETS = (
++    ("flat", _("Flat"), flat_profile()),
++    ("warm", _("Warm"), preset((1, 90, 2, 0.8), (3, 250, 1, 1), (8, 8000, -2, 0.9))),
++    ("bass", _("Bass boost"), preset((1, 65, 4, 0.8), (3, 200, 1.5, 1))),
++    ("bright", _("Bright"), preset((3, 250, -1.5, 1), (7, 4000, 2, 0.8), (8, 8000, 2, 0.9))),
++    ("enhanced", _("Enhanced"), preset((1, 70, 3, 0.8), (8, 8000, 2, 0.8))),
++    ("speech", _("Speech clarity"), preset((2, 125, -3, 0.8), (6, 2000, 2, 1),
++                                            (7, 4000, 1, 1))),
++)
++
++
++@dataclass(frozen=True)
++class State:
++    enabled: bool
++    profile: Profile
++    writable: bool
++    raw: bool | None
++
++
++class PeqPolicy:
++    def __init__(self, backend):
++        self.backend = backend
++
++    def control(self, name, kind, minimum, maximum, count):
++        c = self.backend.read(name)
++        if ((c.type, c.minimum, c.maximum, len(c.values)) != (kind, minimum, maximum, count)
++                or any(type(v) is not int or not minimum <= v <= maximum for v in c.values)):
++            raise MixerError(f"{name}: " + _("Unexpected PEQ control format."))
++        return c
++
++    def read(self):
++        master = self.control(MASTER, BOOLEAN, 0, 1, 1)
++        preamp = self.control(PREAMP, INTEGER, -1, UNITY, 1)
++        writable = master.writable and preamp.writable
++        bands = []
++        for i in range(len(FREQUENCIES)):
++            vec = self.control(band_name(i, "Coefficients"), INTEGER, -(1 << 31), UNITY, 5)
++            switch = self.control(band_name(i, "Switch"), BOOLEAN, 0, 1, 1)
++            if not valid(vec.values):
++                raise MixerError(_("Invalid hardware PEQ coefficients."))
++            bands.append(Band(vec.values, bool(switch.values[0])))
++            writable &= vec.writable and switch.writable
++        # RAW flag reflects the stock DSP bypass, not physical jack presence.
++        try:
++            raw_ctl = self.backend.read("IEC958 Optical Raw Playback Switch")
++            raw = any(raw_ctl.values) if raw_ctl.type == BOOLEAN else None
++        except MixerError:
++            raw = None
++        return State(bool(master.values[0]), Profile(tuple(bands), preamp.values[0]),
++                     writable, raw)
++
++    def ready(self):
++        state = self.read()
++        if not state.writable:
++            raise MixerError(_("PEQ controls are locked or read-only."))
++        return state
++
++    def write(self, name, values):
++        values = tuple(values)
++        actual = self.backend.write(name, values)
++        if actual.values != values:
++            raise MixerError(f"{name}: " + _("Hardware did not accept the requested value."))
++
++    def set_master(self, enabled, auto=True):
++        state = self.ready()
++        if enabled and auto:
++            target = state.profile.with_headroom().preamp
++            if target != state.profile.preamp:
++                self.write(PREAMP, (target,))
++        self.write(MASTER, (int(enabled),))
++
++    def set_preamp(self, db, auto=True):
++        state = self.ready()
++        value = preamp_value(db)
++        if auto:
++            value = min(value, preamp_value(state.profile.recommended_db))
++        self.write(PREAMP, (value,))
++
++    def set_band(self, index, band, auto=True):
++        if (not 0 <= index < len(FREQUENCIES) or not isinstance(band, Band)
++                or type(band.enabled) is not bool or not valid(band.vector)):
++            raise MixerError(_("Invalid PEQ profile."))
++        state = self.ready()
++        self._set_band(state, index, band, auto)
++
++    def set_band_enabled(self, index, enabled, auto=True):
++        state = self.ready()
++        if not 0 <= index < len(FREQUENCIES):
++            raise MixerError(_("Invalid PEQ profile."))
++        band = replace(state.profile.bands[index], enabled=bool(enabled))
++        self._set_band(state, index, band, auto)
++
++    def _set_band(self, state, index, band, auto):
++        old = state.profile.bands[index]
++        bands = list(state.profile.bands)
++        bands[index] = band
++        target = replace(state.profile, bands=tuple(bands))
++        if auto:
++            target = target.with_headroom()
++        # Establish attenuation before a possible boost. Never raise preamp
++        # automatically merely because a band was disabled.
++        if target.preamp != state.profile.preamp:
++            self.write(PREAMP, (target.preamp,))
++        if old.enabled and not band.enabled:
++            self.write(band_name(index, "Switch"), (0,))
++        if old.vector != band.vector:
++            self.write(band_name(index, "Coefficients"), band.vector)
++        if not old.enabled and band.enabled:
++            self.write(band_name(index, "Switch"), (1,))
++
++    def apply(self, profile, auto=True):
++        target = profile.validate()
++        if auto:
++            target = target.with_headroom()
++        state = self.ready()
++        if target == state.profile:
++            return
++        # Multi-band edits are deliberately bypassed as a unit. Keep the
++        # previous global switch on success, and leave bypass on failure.
++        if state.enabled:
++            self.write(MASTER, (0,))
++        if target.preamp != state.profile.preamp:
++            self.write(PREAMP, (target.preamp,))
++        for i, (old, band) in enumerate(zip(state.profile.bands, target.bands)):
++            if old.vector != band.vector:
++                self.write(band_name(i, "Coefficients"), band.vector)
++            if old.enabled != band.enabled:
++                self.write(band_name(i, "Switch"), (int(band.enabled),))
++        if state.enabled:
++            self.write(MASTER, (1,))
++
++
++def profile_path():
++    root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
++    if not root.is_absolute():
++        root = Path.home() / ".config"
++    return root / "audigy-control" / "peq-profiles.json"
++
++
++class ProfileStore:
++    """Atomic local storage; mock mode is intentionally in-memory only."""
++    def __init__(self, path=None, enabled=True):
++        self.path = Path(path) if path is not None else profile_path()
++        self.enabled = enabled
++        self.profiles = {}
++
++    def load(self):
++        if not self.enabled:
++            return dict(self.profiles)
++        if not self.path.exists():
++            self.profiles = {}
++            return {}
++        try:
++            if self.path.stat().st_size > 512 * 1024:
++                raise ValueError("too large")
++            raw = json.loads(self.path.read_text(encoding="utf-8"))
++            if (not isinstance(raw, dict) or raw.get("version") != 1
++                    or not isinstance(raw.get("profiles"), dict)
++                    or len(raw["profiles"]) > PROFILE_LIMIT):
++                raise ValueError("invalid format")
++            profiles = {}
++            for name, value in raw["profiles"].items():
++                if not self.valid_name(name):
++                    raise ValueError("invalid name")
++                profiles[name] = Profile.from_json(value)
++        except (OSError, ValueError, MixerError) as exc:
++            raise MixerError(_("Could not read PEQ profiles.")) from exc
++        self.profiles = profiles
++        return dict(profiles)
++
++    @staticmethod
++    def valid_name(name):
++        return isinstance(name, str) and 1 <= len(name.strip()) <= 80 and not any(
++            ord(ch) < 32 for ch in name)
++
++    def commit(self, profiles):
++        if self.enabled:
++            temp = None
++            try:
++                self.path.parent.mkdir(parents=True, exist_ok=True)
++                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
++                        dir=self.path.parent, prefix=".peq-", delete=False) as f:
++                    temp = Path(f.name)
++                    json.dump({"version": 1, "profiles": {k: v.to_json() for k, v in profiles.items()}},
++                              f, indent=2, ensure_ascii=False)
++                    f.write("\n")
++                    f.flush()
++                    os.fsync(f.fileno())
++                os.replace(temp, self.path)
++            except OSError as exc:
++                raise MixerError(_("Could not save PEQ profiles.")) from exc
++            finally:
++                if temp is not None:
++                    try:
++                        temp.unlink(missing_ok=True)
++                    except OSError:
++                        pass
++        self.profiles = profiles
++
++    def save(self, name, profile):
++        name = name.strip()
++        if not self.valid_name(name):
++            raise MixerError(_("Enter a profile name (1–80 characters)."))
++        current = self.load()
++        if name in current:
++            raise MixerError(_("A profile with this name already exists."))
++        if len(current) >= PROFILE_LIMIT:
++            raise MixerError(_("Too many PEQ profiles."))
++        current[name] = profile.validate()
++        self.commit(current)
++
++    def delete(self, name):
++        current = self.load()
++        if name not in current:
++            raise MixerError(_("Profile no longer exists."))
++        del current[name]
++        self.commit(current)
+--- /dev/null
++++ b/audigy_control/peq_graph.py
+@@ -0,0 +1,143 @@
++"""Logarithmic frequency geometry and Cairo rendering of the PEQ response.
++
++No GTK dependency here; the drawing code can also be exercised off-screen.
++"""
++from __future__ import annotations
++
++import math
++from dataclasses import dataclass
++
++FMIN, FMAX = 20, 20000
++TICKS = (20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000)
++
++
++@dataclass(frozen=True)
++class Plot:
++    left: float
++    top: float
++    width: float
++    height: float
++    low: float
++    high: float
++
++    def x(self, frequency):
++        fraction = math.log(max(FMIN, min(FMAX, frequency)) / FMIN) / math.log(FMAX / FMIN)
++        return self.left + self.width * fraction
++
++    def f(self, x):
++        fraction = max(0, min(1, (x - self.left) / self.width))
++        return FMIN * (FMAX / FMIN) ** fraction
++
++    def y(self, db):
++        fraction = (self.high - max(self.low, min(self.high, db))) / (self.high - self.low)
++        return self.top + self.height * fraction
++
++    def db(self, y):
++        return max(self.low, min(self.high, self.high -
++                   (y - self.top) / self.height * (self.high - self.low)))
++
++
++def frequency_samples(profile, count=360):
++    freqs = {FMIN * (FMAX / FMIN) ** (i / (count - 1)) for i in range(count)}
++    for band in profile.bands:
++        f, _, q = band.params
++        if FMIN <= f <= FMAX:
++            freqs.add(f)
++            # Sample narrowly spaced high-Q peaks as well as a log grid.
++            for k in (-2, -1, -0.5, 0.5, 1, 2):
++                v = f * 2 ** (k / max(1, q) / 8)
++                if FMIN <= v <= FMAX:
++                    freqs.add(v)
++    return tuple((f, profile.response_db(f)) for f in sorted(freqs))
++
++
++def plot_for(profile, width, height, samples=None, bounds=None):
++    if bounds is None:
++        samples = frequency_samples(profile) if samples is None else samples
++        finite = [db for _, db in samples if math.isfinite(db)]
++        low = min([-18] + finite)
++        high = max([12] + finite)
++        low = max(-150, 6 * math.floor(low/6))
++        high = min(126, 6 * math.ceil(high/6))
++    else:
++        low, high = bounds
++    return Plot(48, 16, max(1, width - 63), max(1, height - 46), low, high)
++
++
++def draw(ctx, width, height, profile, enabled, selected, foreground, accent, bounds=None):
++    samples = frequency_samples(profile)
++    p = plot_for(profile, width, height, samples, bounds)
++    def color(rgb, alpha=1):
++        ctx.set_source_rgba(*rgb, alpha)
++    def text(label, x, y, centered=False, opacity=0.8):
++        color(foreground, opacity)
++        ctx.set_font_size(11)
++        extent = ctx.text_extents(label)
++        ctx.move_to(x - (extent[2]/2 if centered else 0), y)
++        ctx.show_text(label)
++
++    # Work in theme colors; the widget card supplies its background.
++    ctx.set_line_width(1)
++    step = 6 if p.high-p.low <= 48 else 12 if p.high-p.low <= 96 else 24
++    first = math.ceil(p.low/step)*step
++    for db in range(first, int(p.high)+1, step):
++        y = p.y(db)
++        color(foreground, .40 if db == 0 else .13)
++        ctx.move_to(p.left, y); ctx.line_to(p.left+p.width, y); ctx.stroke()
++        label = f"{db:+d}" if db else "0"
++        text(label, 5, y+4)
++    text("dB", 5, height-10, opacity=.55)
++    for i, f in enumerate(TICKS):
++        x = p.x(f)
++        color(foreground, .12)
++        ctx.move_to(x, p.top); ctx.line_to(x, p.top+p.height); ctx.stroke()
++        if width >= 600 or i % 2 == 0 or f == FMAX:
++            label = f"{f//1000}k" if f >= 1000 else str(f)
++            # Keep endpoint labels within the widget.
++            text(label, min(width-14, max(14, x)), height-10, True)
++
++    # A configured curve remains visible while bypassed; active path is flat.
++    ctx.save()
++    ctx.rectangle(p.left, p.top, p.width, p.height)
++    ctx.clip()
++    color(accent, .10 if enabled else .045)
++    ctx.move_to(p.left, p.y(0))
++    for f, db in samples:
++        ctx.line_to(p.x(f), p.y(db))
++    ctx.line_to(p.left+p.width, p.y(0)); ctx.close_path(); ctx.fill()
++    color(accent, .95 if enabled else .68)
++    ctx.set_line_width(2.2)
++    if not enabled:
++        ctx.set_dash([5, 4])
++    for i, (f, db) in enumerate(samples):
++        (ctx.move_to if i == 0 else ctx.line_to)(p.x(f), p.y(db))
++    ctx.stroke(); ctx.set_dash([])
++    if not enabled:
++        color(foreground, .7)
++        ctx.set_line_width(1.7)
++        ctx.move_to(p.left, p.y(0)); ctx.line_to(p.left+p.width, p.y(0)); ctx.stroke()
++    ctx.restore()
++
++    # Each point is the individual band gain, not the combined response.
++    # Draw the selected point last, so it remains accessible if bands overlap.
++    indices = sorted(range(len(profile.bands)), key=lambda i: i == selected)
++    for i in indices:
++        band = profile.bands[i]
++        f, gain, _ = band.params
++        x, y = p.x(f), p.y(gain)
++        if i == selected:
++            color(accent, .26)
++            ctx.arc(x, y, 13, 0, 2*math.pi); ctx.fill()
++        color(accent if band.enabled or i == selected else foreground,
++              1 if band.enabled or i == selected else .44)
++        ctx.arc(x, y, 8.5, 0, 2*math.pi); ctx.fill()
++        # Choose high-contrast numeral against the accent color.
++        rgb = accent if band.enabled or i == selected else foreground
++        luminance = .2126*rgb[0] + .7152*rgb[1] + .0722*rgb[2]
++        color((0.05, 0.05, 0.05) if luminance > .57 else (1, 1, 1), .98)
++        ctx.set_font_size(10)
++        label = str(i+1)
++        extent = ctx.text_extents(label)
++        ctx.move_to(x - extent[2]/2 - extent[0], y - extent[3]/2 - extent[1])
++        ctx.show_text(label)
++    return p
+--- /dev/null
++++ b/audigy_control/peq_ui.py
+@@ -0,0 +1,452 @@
++"""Native GTK4 / libadwaita ten-band hardware PEQ page."""
++from __future__ import annotations
++
++from dataclasses import replace
++import gettext
++import math
++import os
++
++import gi
++from gi.repository import Adw, Gtk
++
++from .backend import MixerError
++from .peq import (Band, FREQUENCIES, MIN_DB, PRESETS, PeqPolicy, ProfileStore,
++                  preamp_db)
++from .peq_graph import draw
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++try:
++    gi.require_foreign("cairo")
++    import cairo  # noqa: F401; GI needs the foreign Cairo adapter
++    HAS_CAIRO = True
++except (ImportError, ValueError):
++    HAS_CAIRO = False
++
++
++def spin(minimum, maximum, step, digits, width, tooltip):
++    w = Gtk.SpinButton.new_with_range(minimum, maximum, step)
++    w.set_digits(digits)
++    w.set_numeric(True)
++    w.set_update_policy(Gtk.SpinButtonUpdatePolicy.IF_VALID)
++    w.set_property("width-chars", width)
++    w.set_hexpand(True)
++    w.set_tooltip_text(tooltip)
++    return w
++
++
++def suffix(row, widget):
++    widget.set_valign(Gtk.Align.CENTER)
++    row.add_suffix(widget)
++
++
++def label(text, align=0):
++    return Gtk.Label(label=text, xalign=align, wrap=True)
++
++
++class ResponseGraph(Gtk.DrawingArea):
++    def __init__(self, selection, commit):
++        super().__init__(hexpand=True, content_height=245)
++        self.set_size_request(300, 225)
++        self.profile = None
++        self.enabled = False
++        self.selected = 0
++        self.selection = selection
++        self.commit = commit
++        self.plot = None
++        self.drag_origin = None
++        self.preview = None
++        self.bounds = None
++        self.set_draw_func(self.render)
++        drag = Gtk.GestureDrag()
++        drag.set_button(1)
++        drag.connect("drag-begin", self.drag_begin)
++        drag.connect("drag-update", self.drag_update)
++        drag.connect("drag-end", self.drag_end)
++        drag.connect("cancel", self.drag_cancel)
++        self.add_controller(drag)
++        self.set_tooltip_text(_("Drag a numbered point to adjust frequency and gain."))
++
++    @property
++    def dragging(self):
++        return self.drag_origin is not None
++
++    def sync(self, profile, enabled, selected):
++        if self.dragging:
++            return
++        if (profile, enabled, selected) != (self.profile, self.enabled, self.selected):
++            self.profile, self.enabled, self.selected = profile, enabled, selected
++            self.queue_draw()
++
++    def render(self, widget, ctx, width, height, *_):
++        if self.profile is None:
++            return
++        profile = self.profile
++        if self.preview is not None:
++            bands = list(profile.bands)
++            bands[self.selected] = self.preview
++            profile = replace(profile, bands=tuple(bands))
++        style = self.get_style_context()
++        fg = style.get_color()
++        found, accent = style.lookup_color("accent_color")
++        foreground = (fg.red, fg.green, fg.blue)
++        rgb = (accent.red, accent.green, accent.blue) if found else (.21, .52, .89)
++        self.plot = draw(ctx, width, height, profile, self.enabled, self.selected,
++                         foreground, rgb, self.bounds)
++
++    def drag_begin(self, _gesture, x, y):
++        if self.profile is None or self.plot is None:
++            return
++        # Prefer the currently selected point if overlapping.
++        points = []
++        for i, band in enumerate(self.profile.bands):
++            f, gain, _ = band.params
++            distance = math.hypot(self.plot.x(f)-x, self.plot.y(gain)-y)
++            points.append((distance, i != self.selected, i))
++        distance, not_selected, i = min(points)
++        if distance > 23:
++            return
++        self.selected = i
++        self.selection(i)
++        band = self.profile.bands[i]
++        if not band.editable():
++            return
++        f, gain, q = band.params
++        self.drag_origin = (self.plot.x(f), self.plot.y(gain), q, self.plot)
++        self.bounds = self.plot.low, self.plot.high
++        self.preview = None
++        self.queue_draw()
++
++    def drag_update(self, _gesture, dx, dy):
++        if self.drag_origin is None or math.hypot(dx, dy) < 3:
++            return
++        x, y, q, plot = self.drag_origin
++        frequency = round(plot.f(x+dx), 2)
++        gain = round(max(-12, min(12, plot.db(y+dy)))*2)/2
++        try:
++            self.preview = Band.from_params(frequency, gain, max(.1, min(10, q)),
++                                            self.profile.bands[self.selected].enabled)
++        except MixerError:
++            return  # Keep the last representable drag preview.
++        self.queue_draw()
++
++    def drag_end(self, _gesture, _dx, _dy):
++        preview, index = self.preview, self.selected
++        self.drag_origin = self.preview = self.bounds = None
++        self.queue_draw()
++        if preview is not None:
++            self.commit(index, preview)
++
++    def drag_cancel(self, *_):
++        self.drag_origin = self.preview = self.bounds = None
++        self.queue_draw()
++
++
++class PeqPanel:
++    def __init__(self, window, page):
++        self.window, self.page = window, page
++        self.policy = PeqPolicy(window.backend)
++        self.store = ProfileStore(enabled=not window.args.mock)
++        self.state = None
++        self.syncing = False
++        self.selected = 0
++        self.profile_items = []
++        self.graph = None
++
++        self.missing = Adw.PreferencesGroup(title=_("Hardware PEQ unavailable"))
++        self.missing_label = label(_("Install kernel patches 0003–0005 and rescan the card."))
++        self.missing.add(self.missing_label)
++        page.add(self.missing)
++        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20,
++                            hexpand=True)
++        page.add(self.body)
++
++        group = Adw.PreferencesGroup(title=_("Parametric equalizer"))
++        row = Adw.ActionRow(title=_("Enable hardware PEQ"))
++        self.master_row = row
++        self.master = Gtk.Switch()
++        suffix(row, self.master)
++        row.set_activatable_widget(self.master)
++        group.add(row)
++        self.master.connect("notify::active", self.master_changed)
++
++        self.preamp_row = Adw.ActionRow(title=_("Preamp (dB)"))
++        self.preamp = spin(MIN_DB, 0, .5, 1, 6, _("Input attenuation before all ten bands"))
++        suffix(self.preamp_row, self.preamp)
++        group.add(self.preamp_row)
++        self.preamp.connect("value-changed", self.preamp_changed)
++
++        row = Adw.ActionRow(title=_("Automatic headroom"),
++                            subtitle=_("Lower the preamp before boosting a band"))
++        self.auto = Gtk.Switch(active=True)
++        suffix(row, self.auto)
++        row.set_activatable_widget(self.auto)
++        group.add(row)
++        self.auto.connect("notify::active", lambda *_: self.update_headroom())
++        self.headroom = label("")
++        self.headroom.add_css_class("dim-label")
++        self.headroom.set_margin_top(5)
++        group.add(self.headroom)
++        self.route = label("")
++        self.route.add_css_class("dim-label")
++        group.add(self.route)
++        self.body.append(group)
++
++        graph_group = Adw.PreferencesGroup(title=_("Frequency response"))
++        if HAS_CAIRO:
++            self.graph = ResponseGraph(self.select_band, self.commit_band)
++            frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
++            frame.add_css_class("card")
++            frame.append(self.graph)
++            graph_group.add(frame)
++            self.curve_label = label("")
++            self.curve_label.add_css_class("dim-label")
++            graph_group.add(self.curve_label)
++        else:
++            self.curve_label = label(_("Install Pycairo with PyGObject Cairo support to display the graph."))
++            graph_group.add(self.curve_label)
++        self.body.append(graph_group)
++
++        band_group = Adw.PreferencesGroup(title=_("Manual bands"))
++        band_group.set_description(_("Each band has its own frequency, gain, Q and bypass."))
++        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
++        card.add_css_class("card")
++        grid = Gtk.Grid(column_spacing=10, row_spacing=6, hexpand=True)
++        for setter in (grid.set_margin_start, grid.set_margin_end,
++                       grid.set_margin_top, grid.set_margin_bottom):
++            setter(10)
++        headers = (_("Band"), _("Enabled"), _("Frequency (Hz)"), _("Gain (dB)"), _("Q"))
++        for j, header in enumerate(headers):
++            cell = label(header, .5)
++            cell.add_css_class("caption")
++            cell.add_css_class("dim-label")
++            grid.attach(cell, j, 0, 1, 1)
++        self.band_rows = []
++        for i in range(len(FREQUENCIES)):
++            select = Gtk.Button(label=str(i+1))
++            select.add_css_class("flat")
++            select.set_tooltip_text(_("Select band %d") % (i+1))
++            select.connect("clicked", lambda _, index=i: self.select_band(index))
++            toggle = Gtk.Switch(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
++            toggle.set_tooltip_text(_("Enable band %d") % (i+1))
++            toggle.connect("notify::active", self.band_toggle, i)
++            frequency = spin(20, 20000, 10, 2, 8, _("Center frequency in Hz"))
++            gain = spin(-12, 12, .5, 1, 5, _("Gain in dB"))
++            q = spin(.1, 10, .1, 2, 4, _("Q factor (filter width)"))
++            for k, w in enumerate((frequency, gain, q)):
++                w.connect("value-changed", self.band_changed, i, k)
++            for k, w in enumerate((select, toggle, frequency, gain, q)):
++                grid.attach(w, k, i+1, 1, 1)
++            self.band_rows.append((select, toggle, frequency, gain, q))
++        card.append(grid)
++        band_group.add(card)
++        self.body.append(band_group)
++
++        profiles = Adw.PreferencesGroup(title=_("PEQ presets and profiles"),
++            description=_("Original starting points, not Creative factory presets. Applying a profile keeps the global PEQ switch unchanged."))
++        self.profile_row = Adw.ComboRow(title=_("Preset or saved profile"))
++        profiles.add(self.profile_row)
++        self.profile_row.connect("notify::selected", lambda *_: self.profile_selection())
++        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, homogeneous=True)
++        self.apply_button = Gtk.Button(label=_("Apply profile"))
++        self.apply_button.add_css_class("suggested-action")
++        self.apply_button.connect("clicked", self.apply_profile)
++        self.delete_button = Gtk.Button(label=_("Delete profile"))
++        self.delete_button.add_css_class("destructive-action")
++        self.delete_button.connect("clicked", self.delete_profile)
++        buttons.append(self.apply_button)
++        buttons.append(self.delete_button)
++        profiles.add(buttons)
++        save_row = Adw.ActionRow(title=_("Save current PEQ"))
++        self.profile_name = Gtk.Entry(placeholder_text=_("Profile name"), max_length=80)
++        self.profile_name.set_hexpand(True)
++        suffix(save_row, self.profile_name)
++        save = Gtk.Button(label=_("Save"))
++        save.connect("clicked", self.save_profile)
++        suffix(save_row, save)
++        profiles.add(save_row)
++        self.body.insert_child_after(profiles, graph_group)
++
++        self.reload_profiles()
++        self.select_band(0)
++        self.refresh(force=True)
++
++    def blocked(self):
++        return self.syncing or self.window.updating or self.state is None
++
++    def run(self, operation):
++        self.window.perform(operation)
++        # Also restore widgets after a failure that leaves the same readback.
++        self.refresh(force=True)
++
++    def refresh(self, force=False):
++        if not force and not self.page.get_mapped():
++            return
++        if self.graph is not None and self.graph.dragging:
++            return
++        self.syncing = True
++        try:
++            try:
++                state = self.policy.read()
++            except MixerError as error:
++                self.state = None
++                self.body.set_visible(False)
++                self.missing.set_visible(True)
++                self.missing_label.set_text(
++                    _("Install kernel patches 0003–0005 and rescan the card.") + "\n" + str(error))
++                return
++            self.body.set_visible(True)
++            self.missing.set_visible(False)
++            if not force and state == self.state:
++                return
++            self.state = state
++            self.master.set_active(state.enabled)
++            self.master.set_sensitive(state.writable)
++            self.master_row.set_subtitle(
++                (_("Enabled") if state.enabled else _("Bypassed")) if state.writable
++                else _("PEQ controls are locked or read-only."))
++            self.preamp.set_sensitive(state.writable)
++            db = preamp_db(state.profile.preamp)
++            self.preamp.set_value(max(MIN_DB, db))
++            self.preamp_row.set_subtitle(_("Muted") if not math.isfinite(db) else "")
++            for band, (select, toggle, frequency, gain, q) in zip(state.profile.bands, self.band_rows):
++                f, g, quality = band.params
++                toggle.set_active(band.enabled)
++                toggle.set_sensitive(state.writable)
++                editable = state.writable and band.editable()
++                for w, v, tip in zip((frequency, gain, q), (f, g, quality),
++                                     (_("Center frequency in Hz"), _("Gain in dB"),
++                                      _("Q factor (filter width)"))):
++                    w.set_sensitive(editable)
++                    w.set_tooltip_text(tip if band.editable() else
++                        _("Filter is outside the editor range. Apply a profile to reset it."))
++                    w.set_value(v)
++            if state.raw:
++                self.route.set_text(_("Raw S/PDIF can bypass PEQ. Use the analog PCM profile for the tested optical route."))
++            elif state.raw is False:
++                self.route.set_text(_("PCM processing · front stereo mix · raw passthrough is not processed."))
++            else:
++                self.route.set_text(_("PCM processing · raw S/PDIF status unavailable."))
++            self.update_headroom()
++            self.profile_selection()
++            self.update_graph()
++        finally:
++            self.syncing = False
++
++    def update_headroom(self):
++        if self.state is None:
++            return
++        profile = self.state.profile
++        recommended = profile.recommended_db
++        db = preamp_db(profile.preamp)
++        self.headroom.set_text(
++            (_("Suggested preamp: %+.1f dB · reduce further if clipping occurs.") % recommended)
++            if db <= recommended + .01 else
++            (_("Suggested preamp: %+.1f dB · boost may clip at the current level.") % recommended))
++        self.headroom.remove_css_class("warning")
++        if db > recommended + .01:
++            self.headroom.add_css_class("warning")
++
++    def update_graph(self):
++        if self.graph is None or self.state is None:
++            return
++        self.graph.set_sensitive(self.state.writable)
++        self.graph.sync(self.state.profile, self.state.enabled, self.selected)
++        self.curve_label.set_text(
++            _("Curve includes preamp · points show individual gain · dashed when bypassed.")
++            if not self.state.enabled else
++            _("Curve includes preamp · drag points to adjust frequency and gain."))
++
++    def select_band(self, index):
++        self.selected = index
++        for i, (select, *widgets) in enumerate(self.band_rows):
++            select.remove_css_class("suggested-action")
++            if i == index:
++                select.add_css_class("suggested-action")
++        self.update_graph()
++
++    def master_changed(self, widget, _param):
++        if not self.blocked():
++            self.run(lambda: self.policy.set_master(widget.get_active(), self.auto.get_active()))
++
++    def preamp_changed(self, widget):
++        if not self.blocked():
++            self.run(lambda: self.policy.set_preamp(widget.get_value(), self.auto.get_active()))
++
++    def band_toggle(self, widget, _param, index):
++        if self.blocked():
++            return
++        self.select_band(index)
++        self.run(lambda: self.policy.set_band_enabled(
++            index, widget.get_active(), self.auto.get_active()))
++
++    def band_changed(self, widget, index, field):
++        if self.blocked():
++            return
++        old = self.state.profile.bands[index]
++        f, g, q = old.params
++        params = [max(20, min(20000, f)), max(-12, min(12, g)), max(.1, min(10, q))]
++        params[field] = widget.get_value()
++        self.select_band(index)
++        def change():
++            band = Band.from_params(*params, enabled=old.enabled)
++            self.policy.set_band(index, band, self.auto.get_active())
++        self.run(change)
++
++    def commit_band(self, index, band):
++        if self.blocked():
++            return
++        self.select_band(index)
++        self.run(lambda: self.policy.set_band(index, band, self.auto.get_active()))
++
++    def reload_profiles(self, chosen=None):
++        try:
++            saved = self.store.load()
++        except MixerError as error:
++            saved = {}
++            self.window.overlay.add_toast(Adw.Toast.new(str(error)))
++        self.profile_items = [(name, p, None) for key, name, p in PRESETS]
++        self.profile_items += [(name, p, name) for name, p in sorted(saved.items())]
++        names = [name if key is None else _("Saved: %s") % name
++                 for name, profile, key in self.profile_items]
++        self.profile_row.set_model(Gtk.StringList.new(names))
++        self.profile_row.set_selected(next((i for i, (name, profile, k) in enumerate(self.profile_items)
++                                             if k is not None and k == chosen), 0))
++        self.profile_selection()
++
++    def selected_profile(self):
++        i = self.profile_row.get_selected()
++        return self.profile_items[i] if 0 <= i < len(self.profile_items) else None
++
++    def profile_selection(self):
++        item = self.selected_profile()
++        self.apply_button.set_sensitive(bool(item and self.state and self.state.writable))
++        self.delete_button.set_sensitive(bool(item and item[2] is not None))
++
++    def apply_profile(self, *_args):
++        item = self.selected_profile()
++        if item and self.state and self.state.writable:
++            self.run(lambda: self.policy.apply(item[1], self.auto.get_active()))
++
++    def save_profile(self, *_args):
++        name = self.profile_name.get_text().strip()
++        try:
++            self.store.save(name, self.policy.read().profile)
++        except MixerError as exc:
++            self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++            return
++        self.profile_name.set_text("")
++        self.reload_profiles(name)
++        self.window.overlay.add_toast(Adw.Toast.new(_("PEQ profile saved.")))
++
++    def delete_profile(self, *_args):
++        item = self.selected_profile()
++        if not item or item[2] is None:
++            return
++        try:
++            self.store.delete(item[2])
++        except MixerError as exc:
++            self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++            return
++        self.reload_profiles()
++        self.window.overlay.add_toast(Adw.Toast.new(_("PEQ profile deleted.")))
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -22,6 +22,7 @@
+ from .shortcuts_ui import ShortcutsWindow
+ from .page_ui import WidePreferencesPage
+ from .tone import PRESETS, PRESET_BY_MENU_ID, TonePolicy
++from .peq_ui import PeqPanel
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -291,6 +292,7 @@
+         self.backend = None
+         self.panels = []
+         self.card_page = None
++        self.peq_panel = None
+         self.system_pages = None
+         self.settings = None
+         source = Gio.SettingsSchemaSource.get_default()
+@@ -394,6 +396,7 @@
+             self.system_pages.close()
+             self.system_pages = None
+         self.card_page = None
++        self.peq_panel = None
+         self.clear_main()
+         self.panels = []
+         if self.backend:
+@@ -525,6 +528,10 @@
+             ("Tone Control - Bass", _("Bass"), True),
+             ("Tone Control - Treble", _("Treble"), True),
+         ], _("Bass and treble are the stock FX8010 controls. Their effect depends on the active signal path."))
++        peq = WidePreferencesPage()
++        self.stack.add_titled(peq, "peq", _("PEQ"))
++        self.peq_panel = PeqPanel(self, peq)
++        self.panels.append(self.peq_panel)
+         mixer = WidePreferencesPage()
+         self.stack.add_titled(mixer, "mixer", _("Mixer"))
+         self.add_controls(mixer, _("DSP channels"), [
+@@ -736,6 +743,19 @@
+                     assert len(window.system_pages.panels) >= 5
+                     window.stack.set_visible_child_name("devices")
+                     window.stack.set_visible_child_name("streams")
++                    window.stack.set_visible_child_name("peq")
++                    peq = window.peq_panel
++                    peq.refresh(force=True)
++                    assert peq.state is not None
++                    from .peq import MASTER, band_name
++                    peq.band_rows[3][2].set_value(300)
++                    peq.band_rows[3][3].set_value(-6)
++                    peq.band_rows[3][1].set_active(True)
++                    peq.master.set_active(True)
++                    assert window.backend.read(MASTER).values == (1,)
++                    assert window.backend.read(band_name(3, "Switch")).values == (1,)
++                    assert abs(peq.policy.read().profile.bands[3].params[0] - 300) < .02
++                    peq.master.set_active(False)
+                 except Exception:
+                     import traceback
+                     traceback.print_exc()
+--- a/meson.build
++++ b/meson.build
+@@ -7,6 +7,9 @@
+   'audigy_control/backend.py',
+   'audigy_control/model.py',
+   'audigy_control/tone.py',
++  'audigy_control/peq.py',
++  'audigy_control/peq_graph.py',
++  'audigy_control/peq_ui.py',
+   'audigy_control/ui.py',
+   'audigy_control/card_status.py',
+   'audigy_control/card_ui.py',
+--- a/po/POTFILES
++++ b/po/POTFILES
+@@ -5,3 +5,5 @@
+ audigy_control/shortcuts.py
+ audigy_control/shortcuts_ui.py
+ audigy_control/tone.py
++audigy_control/peq.py
++audigy_control/peq_ui.py
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -555,3 +555,188 @@
+ 
+ msgid "Boosts can clip loud signals. Start at a low playback level. Raw S/PDIF or other bypass paths may not be affected."
+ msgstr "Подсилването може да причини клипинг при силен сигнал. Започнете с ниска сила на звука. Директният S/PDIF и други обходни пътища може да не се влияят."
++
++msgid "A profile with this name already exists."
++msgstr "Вече има профил с това име."
++
++msgid "Apply profile"
++msgstr "Прилагане на профил"
++
++msgid "Automatic headroom"
++msgstr "Автоматичен резерв"
++
++msgid "Band"
++msgstr "Лента"
++
++msgid "Bypassed"
++msgstr "Заобиколен"
++
++msgid "Center frequency in Hz"
++msgstr "Централна честота в Hz"
++
++msgid "Could not read PEQ profiles."
++msgstr "Профилите на параметричния еквалайзер не могат да бъдат прочетени."
++
++msgid "Could not save PEQ profiles."
++msgstr "Профилите на параметричния еквалайзер не могат да бъдат запазени."
++
++msgid "Curve includes preamp · drag points to adjust frequency and gain."
++msgstr "Кривата включва предусилването · местете точките, за да променяте честотата и усилването."
++
++msgid "Curve includes preamp · points show individual gain · dashed when bypassed."
++msgstr "Кривата включва предусилването · точките показват усилването на лентите · прекъсната линия при заобикаляне."
++
++msgid "Delete profile"
++msgstr "Изтриване на профил"
++
++msgid "Drag a numbered point to adjust frequency and gain."
++msgstr "Преместете номерирана точка, за да промените честотата и усилването."
++
++msgid "Each band has its own frequency, gain, Q and bypass."
++msgstr "Всяка лента има собствена честота, усилване, Q и превключвател."
++
++#, python-format
++msgid "Enable band %d"
++msgstr "Включване на лента %d"
++
++msgid "Enable hardware PEQ"
++msgstr "Включване на хардуерния еквалайзер"
++
++msgid "Enhanced"
++msgstr "Усилен"
++
++msgid "Enter a profile name (1–80 characters)."
++msgstr "Въведете име на профила (1–80 знака)."
++
++msgid "Flat"
++msgstr "Неутрален"
++
++msgid "Frequency (Hz)"
++msgstr "Честота (Hz)"
++
++msgid "Frequency response"
++msgstr "Честотна характеристика"
++
++msgid "Frequency, gain or Q is outside the PEQ limits."
++msgstr "Честотата, усилването или Q са извън допустимите граници."
++
++msgid "Gain (dB)"
++msgstr "Усилване (dB)"
++
++msgid "Gain in dB"
++msgstr "Усилване в dB"
++
++msgid "Hardware PEQ unavailable"
++msgstr "Хардуерният еквалайзер не е достъпен"
++
++msgid "Hardware did not accept the requested value."
++msgstr "Хардуерът не прие зададената стойност."
++
++msgid "Input attenuation before all ten bands"
++msgstr "Входно затихване преди десетте ленти"
++
++msgid "Install Pycairo with PyGObject Cairo support to display the graph."
++msgstr "Инсталирайте Pycairo и поддръжката на Cairo в PyGObject, за да виждате графиката."
++
++msgid "Install kernel patches 0003–0005 and rescan the card."
++msgstr "Инсталирайте пачовете 0003–0005 за ядрото и сканирайте картата отново."
++
++msgid "Invalid PEQ profile."
++msgstr "Невалиден профил на еквалайзера."
++
++msgid "Invalid hardware PEQ coefficients."
++msgstr "Невалидни хардуерни коефициенти на еквалайзера."
++
++msgid "Lower the preamp before boosting a band"
++msgstr "Намаляване на входното ниво преди усилване на лента"
++
++msgid "Manual bands"
++msgstr "Ръчна настройка на лентите"
++
++msgid "Original starting points, not Creative factory presets. Applying a profile keeps the global PEQ switch unchanged."
++msgstr "Примерни настройки, не заводски профили на Creative. Прилагането на профил не променя общия превключвател на еквалайзера."
++
++msgid "PCM processing · front stereo mix · raw passthrough is not processed."
++msgstr "Обработка на PCM · предна стереодвойка · необработеният цифров поток не се филтрира."
++
++msgid "PCM processing · raw S/PDIF status unavailable."
++msgstr "Обработка на PCM · състоянието на необработения S/PDIF поток е неизвестно."
++
++msgid "PEQ"
++msgstr "Еквалайзер"
++
++msgid "PEQ controls are locked or read-only."
++msgstr "Контролите на еквалайзера са заключени или само за четене."
++
++msgid "PEQ presets and profiles"
++msgstr "Предварително зададени и потребителски профили"
++
++msgid "PEQ profile deleted."
++msgstr "Профилът на еквалайзера е изтрит."
++
++msgid "PEQ profile saved."
++msgstr "Профилът на еквалайзера е запазен."
++
++msgid "Parametric equalizer"
++msgstr "Параметричен еквалайзер"
++
++msgid "Preamp (dB)"
++msgstr "Предусилване (dB)"
++
++msgid "Preamp must be between −140 and 0 dB."
++msgstr "Предусилването трябва да бъде между −140 и 0 dB."
++
++msgid "Preset or saved profile"
++msgstr "Предварително зададен или запазен профил"
++
++msgid "Profile name"
++msgstr "Име на профила"
++
++msgid "Profile no longer exists."
++msgstr "Профилът вече не съществува."
++
++msgid "Q"
++msgstr "Q"
++
++msgid "Q factor (filter width)"
++msgstr "Q фактор (ширина на филтъра)"
++
++msgid "Raw S/PDIF can bypass PEQ. Use the analog PCM profile for the tested optical route."
++msgstr "Необработеният S/PDIF поток може да заобиколи еквалайзера. За проверения оптичен път използвайте аналоговия PCM профил."
++
++msgid "Save"
++msgstr "Запази"
++
++msgid "Save current PEQ"
++msgstr "Запазване на текущата настройка"
++
++#, python-format
++msgid "Saved: %s"
++msgstr "Запазен: %s"
++
++#, python-format
++msgid "Select band %d"
++msgstr "Избор на лента %d"
++
++msgid "Speech clarity"
++msgstr "Ясна реч"
++
++#, python-format
++msgid "Suggested preamp: %+.1f dB · boost may clip at the current level."
++msgstr "Препоръчано предусилване: %+.1f dB · при текущото ниво може да има изрязване на сигнала."
++
++#, python-format
++msgid "Suggested preamp: %+.1f dB · reduce further if clipping occurs."
++msgstr "Препоръчано предусилване: %+.1f dB · намалете още при изрязване на сигнала."
++
++msgid "This filter exceeds the Q2.30 coefficient limits. Reduce gain or change Q."
++msgstr "Филтърът надхвърля границите на коефициентите Q2.30. Намалете усилването или променете Q."
++
++msgid "Too many PEQ profiles."
++msgstr "Твърде много профили на еквалайзера."
++
++msgid "Unexpected PEQ control format."
++msgstr "Неочакван формат на контрол на еквалайзера."
++
++msgid "Filter is outside the editor range. Apply a profile to reset it."
++msgstr "Филтърът е извън диапазона за редактиране. Приложете профил, за да го нулирате."
+--- /dev/null
++++ b/tests/test_peq.py
+@@ -0,0 +1,192 @@
++import math
++import tempfile
++import unittest
++from dataclasses import replace
++from pathlib import Path
++
++from audigy_control.backend import MockBackend, MixerError
++from audigy_control.peq import (Band, Profile, ProfileStore, PeqPolicy, FREQUENCIES,
++                                PRESETS, MASTER, PREAMP, UNITY, band_name, coefficients,
++                                decode, flat_profile, preamp_value, preamp_db, valid)
++from audigy_control.peq_graph import plot_for, frequency_samples
++
++
++class PeqTests(unittest.TestCase):
++    def setUp(self):
++        self.backend = MockBackend()
++        self.policy = PeqPolicy(self.backend)
++
++    def test_initial_read_only(self):
++        state = self.policy.read()
++        self.assertEqual(state.profile, flat_profile())
++        self.assertFalse(state.enabled)
++        self.assertEqual(self.backend.writes, [])
++
++    def test_coefficient_vectors_match_confirmed_kernel_test(self):
++        self.assertEqual(coefficients(250,-12,1),
++                         (1048326608,-2078488710,1031275548,2078488710,-1005860331))
++        self.assertEqual(coefficients(4000,-12,1),
++                         (806155383,-1240830039,626631731,1240830039,-359045290))
++        for f in FREQUENCIES:
++            for g in (-12, 0, 12):
++                v = coefficients(f, g, 1)
++                fd, gd, qd = decode(v)
++                self.assertAlmostEqual(fd, f, delta=.002)
++                self.assertAlmostEqual(gd, g, places=4)
++                self.assertAlmostEqual(qd, 1, places=4)
++
++    def test_bad_values_and_invalid_fixed_point(self):
++        for params in [(0,0,1), (1000,13,1), (1000,0,0), (float("nan"),0,1),
++                       (12000,12,.1)]:
++            with self.assertRaises(MixerError):
++                coefficients(*params)
++        self.assertFalse(valid((0,0,0,0,0)))
++        self.assertFalse(valid(None))
++        self.assertFalse(valid([True,0,0,0,0]))
++
++    def test_independent_lanes_headroom_first(self):
++        boost = Band.from_params(4000, 6, 1, True)
++        self.policy.set_band(7, boost)
++        self.assertEqual(self.backend.writes[0][0], PREAMP)
++        self.assertEqual(self.backend.writes[1:], [
++            (band_name(7,"Coefficients"),boost.vector),
++            (band_name(7,"Switch"),(1,))])
++        preamp = self.policy.read().profile.preamp
++        self.assertLessEqual(preamp_db(preamp), -8.99)
++        self.policy.set_band_enabled(7, False)
++        self.assertEqual(self.backend.writes[-1], (band_name(7,"Switch"),(0,)))
++        self.assertEqual(self.policy.read().profile.preamp, preamp)
++        self.assertEqual(self.policy.read().profile.bands[7].vector, boost.vector)
++
++    def test_toggle_preserves_live_vector(self):
++        vector = coefficients(4500,-3,1)
++        self.backend.write(band_name(7,"Coefficients"), vector)
++        self.policy.set_band_enabled(7, True)
++        self.assertEqual(self.policy.read().profile.bands[7].vector, vector)
++
++    def test_manual_preamp_and_master(self):
++        boost = Band.from_params(1000, 6, 1, True)
++        self.policy.set_band(5, boost, auto=False)
++        self.policy.set_preamp(0, auto=False)
++        self.assertEqual(self.policy.read().profile.preamp, UNITY)
++        self.backend.writes.clear()
++        self.policy.set_master(True)
++        self.assertEqual([x[0] for x in self.backend.writes], [PREAMP, MASTER])
++        self.assertTrue(self.policy.read().enabled)
++        self.policy.set_preamp(-12)
++        self.assertAlmostEqual(preamp_db(self.policy.read().profile.preamp),-12,places=5)
++        self.policy.set_preamp(0)
++        self.assertLessEqual(preamp_db(self.policy.read().profile.preamp),-8.99)
++
++    def test_apply_preserves_master_and_only_peq(self):
++        original = dict(self.backend.controls)
++        target = PRESETS[2][2]
++        self.policy.apply(target)
++        self.assertFalse(self.policy.read().enabled)
++        for k in original:
++            if not k.startswith("PEQ "):
++                self.assertEqual(original[k], self.backend.controls[k])
++        self.policy.set_master(True)
++        self.backend.writes.clear()
++        self.policy.apply(PRESETS[3][2])
++        self.assertEqual(self.backend.writes[0], (MASTER,(0,)))
++        self.assertEqual(self.backend.writes[-1], (MASTER,(1,)))
++        self.assertEqual(self.policy.read().profile, PRESETS[3][2])
++
++    def test_failure_leaves_global_bypass(self):
++        self.policy.set_master(True)
++        write = self.backend.write
++        def fail(name, values):
++            if name == band_name(1,"Coefficients"):
++                raise MixerError("test failure")
++            return write(name, values)
++        self.backend.write = fail
++        with self.assertRaises(MixerError):
++            self.policy.apply(PRESETS[2][2])
++        self.assertFalse(self.policy.read().enabled)
++
++    def test_locked_or_missing_no_write(self):
++        key = band_name(9,"Coefficients")
++        original = self.backend.controls[key]
++        for c in (replace(original, writable=False), replace(original, maximum=100),
++                  replace(original, values=(1,2))):
++            self.backend.controls[key] = c
++            with self.assertRaises(MixerError):
++                self.policy.apply(PRESETS[2][2])
++            self.assertEqual(self.backend.writes, [])
++        del self.backend.controls[key]
++        with self.assertRaises(MixerError):
++            self.policy.set_master(True)
++        self.assertEqual(self.backend.writes, [])
++
++    def test_profiles_exact_and_memory_only(self):
++        with tempfile.TemporaryDirectory() as d:
++            path = Path(d)/"profiles.json"
++            store = ProfileStore(path)
++            profile = PRESETS[2][2]
++            store.save("R2750DB", profile)
++            self.assertEqual(ProfileStore(path).load()["R2750DB"], profile)
++            with self.assertRaises(MixerError):
++                store.save("R2750DB", profile)
++            store.delete("R2750DB")
++            self.assertEqual(store.load(), {})
++            path.write_text("corrupt")
++            with self.assertRaises(MixerError):
++                store.save("new", profile)
++            self.assertEqual(path.read_text(), "corrupt")
++            mock = ProfileStore(path, enabled=False)
++            mock.save("DT990", profile)
++            self.assertEqual(mock.load(), {"DT990": profile})
++            self.assertEqual(path.read_text(), "corrupt")
++
++    def test_profile_json_and_format_errors(self):
++        profile = PRESETS[4][2]
++        self.assertEqual(Profile.from_json(profile.to_json()), profile)
++        obj = profile.to_json()
++        obj["bands"][0]["enabled"] = 1
++        with self.assertRaises(MixerError):
++            Profile.from_json(obj)
++        with self.assertRaises(MixerError):
++            Profile.from_json({"bands": []})
++
++    def test_curve_matches_cascade_and_preamp(self):
++        bands = list(flat_profile().bands)
++        bands[3] = Band.from_params(250,-12,1,True)
++        bands[7] = Band.from_params(4000,-12,1,True)
++        p = Profile(tuple(bands), preamp_value(-6))
++        self.assertAlmostEqual(p.response_db(250),-18.06,places=2)
++        self.assertAlmostEqual(p.response_db(4000),-18.06,places=2)
++        self.assertAlmostEqual(p.response_db(1000),-7.966,places=2)
++        plot = plot_for(p, 850, 245)
++        for f in (20, 250, 4000, 20000):
++            self.assertAlmostEqual(plot.f(plot.x(f)), f, places=6)
++        for db in (-12, 0, 12):
++            self.assertAlmostEqual(plot.db(plot.y(db)), db)
++        self.assertGreater(len(frequency_samples(p)), 360)
++
++    def test_preset_vectors_all_valid(self):
++        for _, _, profile in PRESETS:
++            profile.validate()
++            self.assertLessEqual(preamp_db(profile.preamp), profile.recommended_db + .01)
++
++class CairoGraphTests(unittest.TestCase):
++    def test_draw_at_multiple_widths(self):
++        try:
++            import cairo
++        except ImportError:
++            self.skipTest("Pycairo unavailable")
++        from audigy_control.peq_graph import draw
++        for width in (320, 900, 1440):
++            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, 245)
++            ctx = cairo.Context(surface)
++            ctx.set_source_rgb(.13, .13, .15)
++            ctx.paint()
++            for enabled in (False, True):
++                plot = draw(ctx, width, 245, PRESETS[4][2], enabled, 1,
++                            (.93, .93, .95), (.95, .42, .13))
++                self.assertGreater(plot.width, 0)
++                self.assertGreater(plot.height, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/README.md
++++ b/README.md
+@@ -10,7 +10,8 @@
+ ## Quick start on Gentoo
+ 
+ Runtime dependencies: Python 3.9+, PyGObject (GTK4 introspection),
+-GTK4, libadwaita 1.2+, and ALSA lib. Build dependencies: Meson, Ninja, gettext,
++GTK4, libadwaita 1.2+, and ALSA lib. The PEQ graph also uses Pycairo.
++Build dependencies: Meson, Ninja, gettext,
+ GLib tools. System tabs require a running Pulse-protocol audio server and
+ a JSON-capable `pactl`; the peak meter additionally needs `parec`.
+ They are optional for the ALSA-only functionality. A separate PulseAudio
+@@ -142,8 +143,7 @@
+ PipeWire can normally route Music → Audigy, Browser → HDMI, etc. The two
+ physical Audigy P17V gates may still carry **the same PCM stream**. No separate
+ analog/optical sinks are invented. Per-physical-output independent PCM
+-routing, jack detection, native PipeWire graph editing, hardware multiband
+-EQ, a system daemon and actual dB calibration are not implemented. This is a
++routing, jack detection, native PipeWire graph editing, a system daemon and actual dB calibration are not implemented. This is a
+ foundation for a pwvucontrol replacement, not full feature parity.
+ 
+ ## Additional system validation on Gentoo
+@@ -313,3 +313,9 @@
+ The versioned ebuild assumes a GitLab release tag `v0.4.1`; publish that
+ tag after importing both tested kernel patches into `kernel/patches/`.
+ The `9999` recipe tracks the main branch.
++
++## Hardware parametric equalizer
++
++The **PEQ** tab requires the SB1550 kernel patches 0003, 0004 and 0005,
++in that order. Other cards or older drivers show an unavailable page and
++can still use the stock tone controls. See [PEQ usage](docs/peq.md).
+--- /dev/null
++++ b/docs/peq.md
+@@ -0,0 +1,63 @@
++# SB1550 hardware parametric equalizer
++
++Requires the 0003, 0004 and 0005 emu10k1 patches, in order. The 0005
++driver exposes 22 controls by name: 10 signed coefficient vectors,
++10 band switches, a global bypass and an attenuation-only preamp.
++The old “PEQ Test” controls are not used by this page.
++
++The PEQ operates on the front stereo PCM mix at the fixed 48 kHz DSP rate.
++The analog PCM profile has been verified with the *single-band* driver
++on headphones and the optical output. The ten-band driver requires
++separate hardware testing. RAW IEC958 bypasses the relevant DSP path.
++This is not a measurement of the speaker/headphone frequency response
++or a PipeWire filter. The bass/treble tab is independent.
++
++## Using the page
++
++- Global PEQ switch bypasses the whole chain including preamp, without
++  losing any individual settings.
++- Manual controls are frequency 20–20,000 Hz, gain −12…+12 dB, Q 0.1–10.
++  Some extreme combinations cannot be represented in signed Q2.30 and
++  are rejected without writing coefficients.
++- The graph calculates the combined response from read-back quantized
++  coefficients and includes preamp. Numbered points show individual
++  band gains. Drag a point to preview frequency and gain; the driver
++  receives one validated vector on release. The other bands stay active.
++  When bypassed, the configured curve is dashed and the active path is
++  flat. This is a model of the PEQ stage, not of the entire sound card.
++- Typing or stepping controls changes one band; use its switch to enable
++  or bypass it. External changes are reflected on refresh.
++- Automatic headroom defaults on. An edit that may boost the signal
++  first lowers the preamp, using the sum of positive band gains plus
++  a 3 dB reserve as a conservative estimate. The app does not
++  automatically raise preamp when reducing or bypassing individual
++  bands. Explicit profile application can set the stored preamp.
++  This cannot guarantee that extreme transients never clip and cannot
++  repair upstream clipping from the stock mixer/tone stage.
++- Presets are original starting points, not Creative factory settings
++  or calibrated speaker/headphone corrections. Choose a preset and
++  click Apply profile. The global PEQ switch is preserved; if a profile
++  write fails, the chain is left bypassed. Flat resets all bands and
++  preamp to neutral. Profiles do not contain output-routing settings.
++- Save current PEQ under a unique name. Profiles are stored as exact
++  integer vectors and preamp in
++  `$XDG_CONFIG_HOME/audigy-control/peq-profiles.json` (normally
++  `~/.config/audigy-control/peq-profiles.json`). Save and delete are
++  explicit, and existing names are not overwritten. Mock mode stores
++  profiles only in memory. Loading the application does not write
++  hardware or automatically apply a profile.
++- Pycairo with the PyGObject foreign-Cairo adapter enables the graph.
++  Without it the manual controls and profiles remain available.
++
++## Test
++
++```fish
++python3 -m unittest discover -s tests -v
++python3 -m audigy_control --mock --smoke-test
++python3 -m audigy_control --mock
++```
++
++On real hardware, first test two cuts, switch each band independently,
++check global bypass and try deliberate low-level boosts with preamp.
++Check that actual ALSA values match the application and test the optical
++route using the PCM profile. Verify suspend/resume separately.

@@ -1,0 +1,970 @@
+--- a/audigy_control/backend.py
++++ b/audigy_control/backend.py
+@@ -259,9 +259,10 @@
+         add("Mic Select", ENUMERATED, 1, (0,), choices=("Mic1", "Mic2"))
+         add("IEC958 Optical Raw Playback Switch", BOOLEAN, 1, (1, 1), False)
+ 
+-        # Match the experimental 0005 kernel ABI, including signed vectors.
+-        from .peq import MASTER, PREAMP, UNITY, band_name, flat_profile
++        # Match the experimental 0005/0006 kernel ABI, including signed vectors.
++        from .peq import MASTER, PREAMP, SHELVES, UNITY, band_name, flat_profile
+         add(MASTER, BOOLEAN, 1, (0,))
++        add(SHELVES, BOOLEAN, 1, (1,), False)
+         self.controls[PREAMP] = Control(PREAMP, INTEGER, -1, UNITY, (UNITY,), True)
+         for i, band in enumerate(flat_profile().bands):
+             name = band_name(i, "Coefficients")
+--- a/audigy_control/peq.py
++++ b/audigy_control/peq.py
+@@ -19,6 +19,8 @@
+ FREQUENCIES = (31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+ MASTER = "PEQ Playback Switch"
+ PREAMP = "PEQ Preamp"
++SHELVES = "PEQ Shelf Filters"
++FILTER_TYPES = ("PK", "LS", "HS")
+ MIN_DB = -140.0
+ PROFILE_LIMIT = 128
+ 
+@@ -27,43 +29,119 @@
+     return f"PEQ Band {index + 1} {suffix}"
+ 
+ 
+-def valid(v):
++def filter_kind(v):
++    """Match the kernel validation, returning PK/LS/HS or None."""
+     if not isinstance(v, (list, tuple)) or len(v) != 5 or any(
+             type(x) is not int or not -(1 << 31) <= x <= UNITY for x in v):
+-        return False
++        return None
+     b0, b1, b2, c1, c2 = v
+-    num, den = b0 - b2, ONE + c2
+-    return (min(den, ONE - c2, ONE - c1 - c2, ONE + c1 - c2) > 1024
+-            and b1 + c1 == 0 and abs(b0 + b2 - (ONE - c2)) <= 2
+-            and num > 0 and num * 4 >= den and num <= den * 4)
+-
+-
+-def coefficients(frequency, gain, q):
+-    """Normalized RBJ peaking EQ, Fx8010 Q2.30 (48 kHz)."""
+-    if not (20 <= frequency <= 20000 and -12 <= gain <= 12 and 0.1 <= q <= 10):
++    n, d = b0 - b2, ONE + c2
++    d0, d2 = ONE - c1 - c2, ONE + c1 - c2
++    if min(d, ONE - c2, d0, d2) <= 1024:
++        return None
++    if b1 + c1 == 0 and abs(b0 + b2 - (ONE - c2)) <= 2:
++        return "PK" if n > 0 and d <= n * 4 and n <= d * 4 else None
++    n0, n2 = b0 + b1 + b2, b0 - b1 + b2
++    if min(n0, n2, n) <= 0:
++        return None
++    if abs(n2 - d2) <= 3:
++        kind, end_num, end_den = "LS", n0, d0
++    elif abs(n0 - d0) <= 3:
++        kind, end_num, end_den = "HS", n2, d2
++    else:
++        return None
++    if end_num * 4 < end_den or end_num > end_den * 4:
++        return None
++    if d > 2 * n or n > 2 * d or d0 * d2 > 4 * (d + 2)**2:
++        return None
++    scale = 1 << 20
++    a = n * scale // d
++    ratio = end_num * scale // end_den
++    square = a * a // scale
++    tolerance = 16 + 16 * scale // min(d, end_den)
++    return kind if abs(square - ratio) <= tolerance else None
++
++
++def valid(v):
++    return filter_kind(v) is not None
++
++
++def coefficients(frequency, gain, q, kind="PK"):
++    """RBJ biquad at 48 kHz, in signed Q2.30; shelf Q is not slope S."""
++    kind = {"LSC": "LS", "HSC": "HS"}.get(kind, kind)
++    if kind not in FILTER_TYPES:
++        raise MixerError(_("Filter type must be PK, LS or HS."))
++    if not 20 <= frequency <= 20000:
++        raise MixerError(_("Frequency, gain or Q is outside the PEQ limits."))
++    if not -12 <= gain <= 12:
++        raise MixerError(_("Frequency, gain or Q is outside the PEQ limits."))
++    if not 0.1 <= q <= (10 if kind == "PK" else 1):
+         raise MixerError(_("Frequency, gain or Q is outside the PEQ limits."))
+     a = 10 ** (gain / 40)
+     w = 2 * math.pi * frequency / 48000
++    c = math.cos(w)
+     alpha = math.sin(w) / (2 * q)
+-    a0 = 1 + alpha / a
+-    v = tuple(round(x / a0 * ONE) for x in (
+-        1 + alpha * a, -2 * math.cos(w), 1 - alpha * a,
+-        2 * math.cos(w), -1 + alpha / a,
+-    ))
++    if kind == "PK":
++        a0 = 1 + alpha / a
++        coefs = (1 + alpha * a, -2 * c, 1 - alpha * a,
++                 2 * c, -1 + alpha / a)
++    elif kind == "LS":
++        t = 2 * math.sqrt(a) * alpha
++        a0 = (a + 1) + (a - 1) * c + t
++        coefs = (
++            a * ((a + 1) - (a - 1) * c + t),
++            2 * a * ((a - 1) - (a + 1) * c),
++            a * ((a + 1) - (a - 1) * c - t),
++            2 * ((a - 1) + (a + 1) * c),
++            -((a + 1) + (a - 1) * c - t),
++        )
++    else:
++        t = 2 * math.sqrt(a) * alpha
++        a0 = (a + 1) - (a - 1) * c + t
++        coefs = (
++            a * ((a + 1) + (a - 1) * c + t),
++            -2 * a * ((a - 1) + (a + 1) * c),
++            a * ((a + 1) + (a - 1) * c - t),
++            -2 * ((a - 1) - (a + 1) * c),
++            -((a + 1) - (a - 1) * c - t),
++        )
++    v = tuple(round(x / a0 * ONE) for x in coefs)
+     if not valid(v):
+         raise MixerError(_("This filter exceeds the Q2.30 coefficient limits. Reduce gain or change Q."))
+     return v
+ 
+ 
++def decode_typed(v):
++    """Recover approximate type, Fc, gain and Q from quantized coefficients."""
++    kind = filter_kind(v)
++    if kind is None:
++        raise MixerError(_("Invalid hardware PEQ coefficients."))
++    b0, _, b2, c1, c2 = v
++    ratio = (b0 - b2) / (ONE + c2)
++    if kind == "PK":
++        a = math.sqrt(ratio)
++        w = math.acos(c1 / (ONE - c2))
++        alpha = a * (ONE + c2) / (ONE - c2)
++        return kind, w * 48000 / (2 * math.pi), 20 * math.log10(ratio), math.sin(w) / (2 * alpha)
++    d0, d2, d = ONE - c1 - c2, ONE + c1 - c2, ONE + c2
++    t2 = (d0 / d2) * (ratio if kind == "LS" else 1 / ratio)
++    return kind, math.atan(math.sqrt(t2)) * 48000 / math.pi, 40 * math.log10(ratio), math.sqrt(d0 * d2) / (2 * d)
++
++
++def peak_bound(v):
++    """Conservative steady-state amplitude bound in dB (Q <= 1 shelves)."""
++    kind, _, gain, q = decode_typed(v)
++    if kind == "PK":
++        return max(0, gain)
++    # A shelf with Q <= 1/sqrt(2) is monotonic. Above this Q,
++    # the normalized magnitude denominator is at least half the sum
++    # of its squared endpoint terms: allow sqrt(2), rounded up in dB.
++    return max(0, gain) + (3.02 if q > 1 / math.sqrt(2) else 0)
++
++
+ def decode(v):
+-    if not valid(v):
+-        raise MixerError(_("Invalid hardware PEQ coefficients."))
+-    b0, b1, b2, c1, c2 = v
+-    ratio = (b0 - b2) / (ONE + c2)
+-    a = math.sqrt(ratio)
+-    w = math.acos(c1 / (ONE - c2))
+-    alpha = a * (ONE + c2) / (ONE - c2)
+-    return w * 48000 / (2 * math.pi), 20 * math.log10(ratio), math.sin(w) / (2 * alpha)
++    """Keep the original frequency/gain/Q API; type is inferred separately."""
++    return decode_typed(v)[1:]
+ 
+ 
+ def preamp_value(db):
+@@ -85,14 +163,19 @@
+     def params(self):
+         return decode(self.vector)
+ 
++    @property
++    def kind(self):
++        return filter_kind(self.vector)
++
+     @classmethod
+-    def from_params(cls, frequency, gain=0, q=1, enabled=False):
+-        return cls(coefficients(frequency, gain, q), bool(enabled))
++    def from_params(cls, frequency, gain=0, q=1, enabled=False, kind="PK"):
++        return cls(coefficients(frequency, gain, q, kind), bool(enabled))
+ 
+     def editable(self):
+         f, g, q = self.params
+         # Allow minute rounding errors near an exact boundary.
+-        return 19.99 <= f <= 20000.01 and -12.0001 <= g <= 12.0001 and 0.0999 <= q <= 10.001
++        return (19.99 <= f <= 20000.01 and -12.0001 <= g <= 12.0001
++                and 0.0999 <= q <= (10.001 if self.kind == "PK" else 1.001))
+ 
+     def response_db(self, z):
+         b0, b1, b2, c1, c2 = (v / ONE for v in self.vector)
+@@ -114,10 +197,14 @@
+         return self
+ 
+     @property
++    def requires_shelves(self):
++        return any(b.kind in ("LS", "HS") for b in self.bands)
++
++    @property
+     def recommended_db(self):
+-        # Sum of positive center gains + 3 dB reserve: a conservative
+-        # steady-state estimate, not protection against all transients.
+-        boost = sum(max(0.0, b.params[1]) for b in self.bands if b.enabled)
++        # Sum bounds for individual stages, including possible shelf
++        # overshoot, plus 3 dB reserve. Not a transient-clipping guarantee.
++        boost = sum(peak_bound(b.vector) for b in self.bands if b.enabled)
+         return -math.ceil(boost + 3 - 1e-6) if boost > 0.001 else 0
+ 
+     def with_headroom(self):
+@@ -170,12 +257,69 @@
+ )
+ 
+ 
++# Full user-supplied DT 990 profiles, with the original preamp values.
++# These are examples, not measurements performed by Audigy Control.
++_DT990_FILTERS = {
++    "old": (-4.7, (
++        ("LS", 105, 5, .71), ("PK", 100, -5.2, .4),
++        ("PK", 650, 1.2, 1.8), ("PK", 1900, -.6, 3),
++        ("PK", 2600, -.9, 5), ("PK", 3150, 2.5, 1.41),
++        ("PK", 3800, -.9, 5), ("PK", 8400, -2.5, 6),
++        ("PK", 9400, -3, 6), ("HS", 9000, -6, .71),
++    )),
++    "new": (-5, (
++        ("LS", 45, 5, .7), ("PK", 170, -3, .8),
++        ("PK", 700, 3.2, 1), ("PK", 1150, -1.8, 1.5),
++        ("PK", 2900, -1.6, 5), ("PK", 5850, -6.5, 3.8),
++        ("PK", 7200, 4.5, 6), ("PK", 8300, -6, 6),
++        ("HS", 9000, -7, .7), ("PK", 12700, -6, 7),
++    )),
++    "custom": (-4, (
++        ("LS", 105, 8, .70), ("PK", 541, 3, .52),
++        ("PK", 64, -7.4, .38), ("PK", 7731, -2, 1.06),
++        ("PK", 640, .5, 2.47), ("HS", 10000, -3, .70),
++        ("PK", 7136, 1.5, 2.08), ("PK", 5897, -2, 5.3),
++        ("PK", 4193, 1, 1.51), ("PK", 9436, 4, 3.53),
++    )),
++}
++
++
++def dt990_profile(key):
++    db, filters = _DT990_FILTERS[key]
++    return Profile(tuple(Band.from_params(f, g, q, True, kind)
++                         for kind, f, g, q in filters), preamp_value(db))
++
++
++HEADPHONE_PRESETS = (
++    ("dt990-old", _("DT 990 · Old earpads (full)"), dt990_profile("old")),
++    ("dt990-new", _("DT 990 · New earpads (full)"), dt990_profile("new")),
++    ("dt990-custom", _("DT 990 · Custom (full)"), dt990_profile("custom")),
++)
++
++
++def matching_profile(live, candidates):
++    """Return (index, preamp_adjusted) or (None, False).
++
++    Full equality has priority; otherwise match exact band vectors and
++    switches, indicating explicitly that the preamp differs. Global
++    bypass/routing are not part of a profile. No writes or rounding.
++    """
++    for index, candidate in enumerate(candidates):
++        if live == candidate:
++            return index, False
++    for index, candidate in enumerate(candidates):
++        if live.bands == candidate.bands:
++            return index, True
++    return None, False
++
++
+ @dataclass(frozen=True)
+ class State:
+     enabled: bool
+     profile: Profile
+     writable: bool
+     raw: bool | None
++    shelves: bool = False
+ 
+ 
+ class PeqPolicy:
+@@ -193,11 +337,16 @@
+         master = self.control(MASTER, BOOLEAN, 0, 1, 1)
+         preamp = self.control(PREAMP, INTEGER, -1, UNITY, 1)
+         writable = master.writable and preamp.writable
++        try:
++            cap = self.control(SHELVES, BOOLEAN, 0, 1, 1)
++            shelves = cap.values == (1,)
++        except MixerError:
++            shelves = False
+         bands = []
+         for i in range(len(FREQUENCIES)):
+             vec = self.control(band_name(i, "Coefficients"), INTEGER, -(1 << 31), UNITY, 5)
+             switch = self.control(band_name(i, "Switch"), BOOLEAN, 0, 1, 1)
+-            if not valid(vec.values):
++            if not valid(vec.values) or (not shelves and filter_kind(vec.values) != "PK"):
+                 raise MixerError(_("Invalid hardware PEQ coefficients."))
+             bands.append(Band(vec.values, bool(switch.values[0])))
+             writable &= vec.writable and switch.writable
+@@ -208,7 +357,7 @@
+         except MixerError:
+             raw = None
+         return State(bool(master.values[0]), Profile(tuple(bands), preamp.values[0]),
+-                     writable, raw)
++                     writable, raw, shelves)
+ 
+     def ready(self):
+         state = self.read()
+@@ -252,6 +401,8 @@
+         self._set_band(state, index, band, auto)
+ 
+     def _set_band(self, state, index, band, auto):
++        if band.kind != "PK" and not state.shelves:
++            raise MixerError(_("Low/high shelf filters require kernel patch 0006."))
+         old = state.profile.bands[index]
+         bands = list(state.profile.bands)
+         bands[index] = band
+@@ -274,6 +425,8 @@
+         if auto:
+             target = target.with_headroom()
+         state = self.ready()
++        if target.requires_shelves and not state.shelves:
++            raise MixerError(_("Low/high shelf filters require kernel patch 0006."))
+         if target == state.profile:
+             return
+         # Multi-band edits are deliberately bypassed as a unit. Keep the
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -11,7 +11,8 @@
+ 
+ from .backend import MixerError
+ from .choice_ui import readable_choice
+-from .peq import (Band, FREQUENCIES, MIN_DB, PRESETS, PeqPolicy, ProfileStore,
++from .peq import (Band, FILTER_TYPES, FREQUENCIES, HEADPHONE_PRESETS,
++                  MIN_DB, PRESETS, PeqPolicy, ProfileStore, matching_profile,
+                   preamp_db)
+ from .peq_graph import draw
+ 
+@@ -46,7 +47,7 @@
+ 
+ 
+ class ResponseGraph(Gtk.DrawingArea):
+-    def __init__(self, selection, commit):
++    def __init__(self, selection, commit, kind_for, editable):
+         super().__init__(hexpand=True, content_height=245)
+         self.set_size_request(300, 225)
+         self.profile = None
+@@ -54,6 +55,8 @@
+         self.selected = 0
+         self.selection = selection
+         self.commit = commit
++        self.kind_for = kind_for
++        self.editable = editable
+         self.plot = None
+         self.drag_origin = None
+         self.preview = None
+@@ -110,10 +113,11 @@
+         self.selected = i
+         self.selection(i)
+         band = self.profile.bands[i]
+-        if not band.editable():
++        if not band.editable() or not self.editable(i):
+             return
+         f, gain, q = band.params
+-        self.drag_origin = (self.plot.x(f), self.plot.y(gain), q, self.plot)
++        self.drag_origin = (self.plot.x(f), self.plot.y(gain), q, self.plot,
++                            self.kind_for(i))
+         self.bounds = self.plot.low, self.plot.high
+         self.preview = None
+         self.queue_draw()
+@@ -121,22 +125,24 @@
+     def drag_update(self, _gesture, dx, dy):
+         if self.drag_origin is None or math.hypot(dx, dy) < 3:
+             return
+-        x, y, q, plot = self.drag_origin
++        x, y, q, plot, kind = self.drag_origin
+         frequency = round(plot.f(x+dx), 2)
+         gain = round(max(-12, min(12, plot.db(y+dy)))*2)/2
+         try:
+-            self.preview = Band.from_params(frequency, gain, max(.1, min(10, q)),
+-                                            self.profile.bands[self.selected].enabled)
++            self.preview = Band.from_params(
++                frequency, gain, max(.1, min(10 if kind == "PK" else 1, q)),
++                self.profile.bands[self.selected].enabled, kind)
+         except MixerError:
+             return  # Keep the last representable drag preview.
+         self.queue_draw()
+ 
+     def drag_end(self, _gesture, _dx, _dy):
+         preview, index = self.preview, self.selected
++        kind = self.drag_origin[-1] if self.drag_origin is not None else "PK"
+         self.drag_origin = self.preview = self.bounds = None
+         self.queue_draw()
+         if preview is not None:
+-            self.commit(index, preview)
++            self.commit(index, preview, kind)
+ 
+     def drag_cancel(self, *_):
+         self.drag_origin = self.preview = self.bounds = None
+@@ -152,6 +158,10 @@
+         self.syncing = False
+         self.selected = 0
+         self.profile_items = []
++        # At exactly 0 dB the transfer function is flat; a type may be
++        # indistinguishable in hardware. Remember the editor choice only
++        # while its exact read-back vector is unchanged, in this session.
++        self.kind_hints = [None] * len(FREQUENCIES)
+         self.graph = None
+ 
+         self.missing = Adw.PreferencesGroup(title=_("Hardware PEQ unavailable"))
+@@ -195,7 +205,8 @@
+ 
+         graph_group = self.graph_group = Adw.PreferencesGroup(title=_("Frequency response"))
+         if HAS_CAIRO:
+-            self.graph = ResponseGraph(self.select_band, self.commit_band)
++            self.graph = ResponseGraph(self.select_band, self.commit_band,
++                                       self.kind_for, self.band_editable)
+             frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+             frame.add_css_class("card")
+             frame.append(self.graph)
+@@ -209,14 +220,15 @@
+         self.body.append(graph_group)
+ 
+         band_group = self.band_group = Adw.PreferencesGroup(title=_("Manual bands"))
+-        band_group.set_description(_("Each band has its own frequency, gain, Q and bypass."))
++        self.band_info = _("PK: peak · LS: low shelf · HS: high shelf. Q: 0.1–10 (PK), 0.1–1 (LS/HS).")
++        band_group.set_description(self.band_info)
+         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         card.add_css_class("card")
+         grid = Gtk.Grid(column_spacing=10, row_spacing=6, hexpand=True)
+         for setter in (grid.set_margin_start, grid.set_margin_end,
+                        grid.set_margin_top, grid.set_margin_bottom):
+             setter(10)
+-        headers = (_("Band"), _("Enabled"), _("Frequency (Hz)"), _("Gain (dB)"), _("Q"))
++        headers = (_("Band"), _("Enabled"), _("Filter type"), _("Frequency (Hz)"), _("Gain (dB)"), _("Q"))
+         for j, header in enumerate(headers):
+             cell = label(header, .5)
+             cell.add_css_class("caption")
+@@ -231,20 +243,32 @@
+             toggle = Gtk.Switch(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+             toggle.set_tooltip_text(_("Enable band %d") % (i+1))
+             toggle.connect("notify::active", self.band_toggle, i)
++            kind = readable_choice(Gtk.DropDown.new_from_strings(list(FILTER_TYPES)))
++            kind.set_valign(Gtk.Align.CENTER)
++            kind.set_tooltip_text(self.band_info)
++            kind.connect("notify::selected", self.kind_changed, i)
+             frequency = spin(20, 20000, 10, 2, 8, _("Center frequency in Hz"))
+             gain = spin(-12, 12, .5, 1, 5, _("Gain in dB"))
+             q = spin(.1, 10, .1, 2, 4, _("Q factor (filter width)"))
+             for k, w in enumerate((frequency, gain, q)):
+                 w.connect("value-changed", self.band_changed, i, k)
+-            for k, w in enumerate((select, toggle, frequency, gain, q)):
++            for k, w in enumerate((select, toggle, kind, frequency, gain, q)):
+                 grid.attach(w, k, i+1, 1, 1)
+-            self.band_rows.append((select, toggle, frequency, gain, q))
++            # Keep the existing field indices for smoke tests and callers.
++            self.band_rows.append((select, toggle, frequency, gain, q, kind))
+         card.append(grid)
+         band_group.add(card)
+         self.body.append(band_group)
+ 
+         profiles = self.profiles_group = Adw.PreferencesGroup(title=_("PEQ presets and profiles"),
+-            description=_("Original starting points, not Creative factory presets. Applying a profile keeps the global PEQ switch unchanged."))
++            description=_("Example settings, including supplied DT 990 profiles. Applying a profile keeps the global PEQ switch unchanged."))
++        active_row = Adw.ActionRow(title=_("Current hardware profile"))
++        self.active_profile = label("", 1)
++        self.active_profile.set_hexpand(True)
++        self.active_profile.set_max_width_chars(48)
++        self.active_profile.add_css_class("dim-label")
++        suffix(active_row, self.active_profile)
++        profiles.add(active_row)
+         self.profile_row = readable_choice(Adw.ComboRow(title=_("Preset or saved profile")))
+         profiles.add(self.profile_row)
+         self.profile_row.connect("notify::selected", lambda *_: self.profile_selection())
+@@ -300,7 +324,10 @@
+             self.missing.set_visible(False)
+             if not force and state == self.state:
+                 return
++            profile_changed = self.state is None or self.state.profile != state.profile
+             self.state = state
++            self.band_group.set_description(self.band_info if state.shelves else
++                _("Peak filters only. Install kernel patch 0006 for shelf filters."))
+             self.master.set_active(state.enabled)
+             self.master.set_sensitive(state.writable)
+             self.master_row.set_subtitle(
+@@ -310,11 +337,18 @@
+             db = preamp_db(state.profile.preamp)
+             self.preamp.set_value(max(MIN_DB, db))
+             self.preamp_row.set_subtitle(_("Muted") if not math.isfinite(db) else "")
+-            for band, (select, toggle, frequency, gain, q) in zip(state.profile.bands, self.band_rows):
++            for index, (band, widgets) in enumerate(zip(state.profile.bands, self.band_rows)):
++                select, toggle, frequency, gain, q, kind = widgets
+                 f, g, quality = band.params
++                kind_value = self.kind_for(index)
++                kind.set_selected(FILTER_TYPES.index(kind_value))
++                kind.set_sensitive(state.shelves and state.writable and band.editable())
++                kind.set_tooltip_text(self.band_info if state.shelves else
++                    _("Low/high shelf filters require kernel patch 0006."))
++                q.get_adjustment().set_upper(10 if kind_value == "PK" else 1)
+                 toggle.set_active(band.enabled)
+                 toggle.set_sensitive(state.writable)
+-                editable = state.writable and band.editable()
++                editable = self.band_editable(index)
+                 for w, v, tip in zip((frequency, gain, q), (f, g, quality),
+                                      (_("Center frequency in Hz"), _("Gain in dB"),
+                                       _("Q factor (filter width)"))):
+@@ -329,7 +363,7 @@
+             else:
+                 self.route.set_text(_("PCM processing · raw S/PDIF status unavailable."))
+             self.update_headroom()
+-            self.profile_selection()
++            self.sync_active_profile(select=profile_changed)
+             self.update_graph()
+         finally:
+             self.syncing = False
+@@ -381,24 +415,68 @@
+         self.run(lambda: self.policy.set_band_enabled(
+             index, widget.get_active(), self.auto.get_active()))
+ 
++    def kind_for(self, index):
++        if self.state is None or not self.state.shelves:
++            return "PK"
++        band = self.state.profile.bands[index]
++        hint = self.kind_hints[index]
++        if hint is not None and hint[0] == band.vector and band.kind == "PK":
++            return hint[1]
++        self.kind_hints[index] = None
++        return band.kind
++
++    def band_editable(self, index):
++        return bool(self.state and self.state.writable and
++                    self.state.profile.bands[index].editable())
++
++    def write_band(self, index, band, kind):
++        # Record an explicit flat shelf choice before refreshing. Nonflat
++        # filters are unambiguously inferred from the hardware vector.
++        self.policy.set_band(index, band, self.auto.get_active())
++        self.kind_hints[index] = ((band.vector, kind)
++                                  if band.kind == "PK" and kind != "PK" else None)
++
++    def kind_changed(self, widget, _param, index):
++        if self.blocked() or not self.state.shelves:
++            return
++        selected = widget.get_selected()
++        if not 0 <= selected < len(FILTER_TYPES):
++            return
++        kind = FILTER_TYPES[selected]
++        old = self.state.profile.bands[index]
++        f, g, q = old.params
++        self.select_band(index)
++
++        def change():
++            # A shelf has a tighter Q range; switching from a peak with
++            # Q > 1 clamps Q to the supported maximum.
++            band = Band.from_params(max(20, min(20000, f)),
++                                    max(-12, min(12, g)),
++                                    max(.1, min(10 if kind == "PK" else 1, q)),
++                                    old.enabled, kind)
++            self.write_band(index, band, kind)
++        self.run(change)
++
+     def band_changed(self, widget, index, field):
+         if self.blocked():
+             return
+         old = self.state.profile.bands[index]
++        kind = self.kind_for(index)
+         f, g, q = old.params
+-        params = [max(20, min(20000, f)), max(-12, min(12, g)), max(.1, min(10, q))]
++        params = [max(20, min(20000, f)), max(-12, min(12, g)),
++                  max(.1, min(10 if kind == "PK" else 1, q))]
+         params[field] = widget.get_value()
+         self.select_band(index)
+         def change():
+-            band = Band.from_params(*params, enabled=old.enabled)
+-            self.policy.set_band(index, band, self.auto.get_active())
++            band = Band.from_params(*params, enabled=old.enabled, kind=kind)
++            self.write_band(index, band, kind)
+         self.run(change)
+ 
+-    def commit_band(self, index, band):
++    def commit_band(self, index, band, kind):
+         if self.blocked():
+             return
+         self.select_band(index)
+-        self.run(lambda: self.policy.set_band(index, band, self.auto.get_active()))
++        self.run(lambda: self.write_band(index, band, kind))
+ 
+     def reload_profiles(self, chosen=None):
+         try:
+@@ -406,28 +484,66 @@
+         except MixerError as error:
+             saved = {}
+             self.window.overlay.add_toast(Adw.Toast.new(str(error)))
+-        self.profile_items = [(name, p, None) for key, name, p in PRESETS]
++        self.profile_items = [(name, p, None) for key, name, p in PRESETS + HEADPHONE_PRESETS]
+         self.profile_items += [(name, p, name) for name, p in sorted(saved.items())]
+-        names = [name if key is None else _("Saved: %s") % name
+-                 for name, profile, key in self.profile_items]
++        names = [_("Choose profile…")] + [
++            name if key is None else _("Saved: %s") % name
++            for name, profile, key in self.profile_items]
+         self.profile_row.set_model(Gtk.StringList.new(names))
+-        self.profile_row.set_selected(next((i for i, (name, profile, k) in enumerate(self.profile_items)
+-                                             if k is not None and k == chosen), 0))
++        self.sync_active_profile(select=True)
++        if chosen is not None:
++            self.profile_row.set_selected(next((i + 1 for i, (name, profile, k)
++                                                in enumerate(self.profile_items)
++                                                if k == chosen), 0))
++            self.sync_active_profile(select=False)
++
++    def selected_profile(self):
++        i = self.profile_row.get_selected() - 1
++        return self.profile_items[i] if 0 <= i < len(self.profile_items) else None
++
++    def sync_active_profile(self, select=False):
++        if self.state is None:
++            self.active_profile.set_text("—")
++            if select:
++                self.profile_row.set_selected(0)
++            self.profile_selection()
++            return
++        # Exact vector/switch/preamp equality wins; when duplicates exist
++        # prefer the selected name, then saved names, then built-in names.
++        selected = self.profile_row.get_selected() - 1
++        order = sorted(range(len(self.profile_items)),
++                       key=lambda i: (i != selected, self.profile_items[i][2] is None))
++        pos, adjusted = matching_profile(self.state.profile,
++                            [self.profile_items[i][1] for i in order])
++        if pos is None:
++            index = None
++            self.active_profile.set_text(_("Custom settings"))
++        else:
++            index = order[pos]
++            name = self.profile_items[index][0]
++            self.active_profile.set_text(_("%s · adjusted preamp") % name
++                                         if adjusted else name)
++        if select:
++            self.profile_row.set_selected(0 if index is None else index + 1)
+         self.profile_selection()
+-
+-    def selected_profile(self):
+-        i = self.profile_row.get_selected()
+-        return self.profile_items[i] if 0 <= i < len(self.profile_items) else None
+ 
+     def profile_selection(self):
+         item = self.selected_profile()
+-        self.apply_button.set_sensitive(bool(item and self.state and self.state.writable))
++        supported = bool(item and self.state and
++                         (self.state.shelves or not item[1].requires_shelves))
++        self.apply_button.set_sensitive(bool(supported and self.state.writable))
++        self.apply_button.set_tooltip_text(
++            _("Low/high shelf filters require kernel patch 0006.")
++            if item and self.state and not supported else None)
+         self.delete_button.set_sensitive(bool(item and item[2] is not None))
+ 
+     def apply_profile(self, *_args):
+         item = self.selected_profile()
+         if item and self.state and self.state.writable:
+-            self.run(lambda: self.policy.apply(item[1], self.auto.get_active()))
++            def change():
++                self.policy.apply(item[1], self.auto.get_active())
++                self.kind_hints = [None] * len(FREQUENCIES)
++            self.run(change)
+ 
+     def save_profile(self, *_args):
+         name = self.profile_name.get_text().strip()
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -748,7 +748,7 @@
+                     peq = window.peq_panel
+                     peq.refresh(force=True)
+                     assert peq.state is not None
+-                    from .peq import MASTER, band_name
++                    from .peq import MASTER, PREAMP, HEADPHONE_PRESETS, band_name, preamp_value
+                     peq.band_rows[3][2].set_value(300)
+                     peq.band_rows[3][3].set_value(-6)
+                     peq.band_rows[3][1].set_active(True)
+@@ -757,6 +757,39 @@
+                     assert window.backend.read(band_name(3, "Switch")).values == (1,)
+                     assert abs(peq.policy.read().profile.bands[3].params[0] - 300) < .02
+                     peq.master.set_active(False)
++                    # Flat shelf choice survives readback until a non-flat
++                    # vector makes its type identifiable.
++                    assert peq.active_profile.get_text() != ""
++                    peq.band_rows[0][5].set_selected(1)
++                    assert peq.band_rows[0][5].get_selected() == 1
++                    peq.band_rows[0][4].set_value(.7)
++                    peq.band_rows[0][2].set_value(105)
++                    peq.band_rows[0][3].set_value(-4)
++                    assert peq.policy.read().profile.bands[0].kind == "LS"
++                    peq.band_rows[0][1].set_active(True)
++                    # Apply a full DT990 profile and observe the actual
++                    # read-back name even if automatic headroom differs.
++                    profile = HEADPHONE_PRESETS[-1][2]
++                    index = next(i for i, item in enumerate(peq.profile_items) if item[1] == profile)
++                    peq.profile_row.set_selected(index + 1)
++                    peq.apply_profile()
++                    assert peq.policy.read().profile == profile.with_headroom()
++                    assert peq.profile_row.get_selected() == index + 1
++                    assert HEADPHONE_PRESETS[-1][1] in peq.active_profile.get_text()
++                    window.backend.write(PREAMP, (preamp_value(-11),))
++                    peq.refresh(force=True)
++                    assert HEADPHONE_PRESETS[-1][1] in peq.active_profile.get_text()
++                    assert peq.profile_row.get_selected() == index + 1
++                    # Selecting a different preset is not the same as
++                    # applying it; no write on refresh with unchanged state.
++                    previous = peq.active_profile.get_text()
++                    peq.profile_row.set_selected(1)
++                    peq.refresh(force=True)
++                    assert peq.active_profile.get_text() == previous
++                    assert peq.profile_row.get_selected() == 1
++                    window.backend.write(band_name(3, "Switch"), (0,))
++                    peq.refresh(force=True)
++                    assert peq.profile_row.get_selected() == 0
+                     pages = window.system_pages
+                     assert peq.graph_group.get_next_sibling() == peq.band_group
+                     if pages.scope:
+--- a/tests/test_peq.py
++++ b/tests/test_peq.py
+@@ -7,7 +7,8 @@
+ from audigy_control.backend import MockBackend, MixerError
+ from audigy_control.peq import (Band, Profile, ProfileStore, PeqPolicy, FREQUENCIES,
+                                 PRESETS, MASTER, PREAMP, UNITY, band_name, coefficients,
+-                                decode, flat_profile, preamp_value, preamp_db, valid)
++                                decode, decode_typed, filter_kind, flat_profile, preamp_value,
++                                preamp_db, valid, SHELVES, HEADPHONE_PRESETS, matching_profile)
+ from audigy_control.peq_graph import plot_for, frequency_samples
+ 
+ 
+@@ -169,6 +170,90 @@
+             profile.validate()
+             self.assertLessEqual(preamp_db(profile.preamp), profile.recommended_db + .01)
+ 
++    def test_shelf_encoding_response_and_bounds(self):
++        for kind, frequency, gain, q, expected in (
++                ("LS", 105, 8, .70, (1078649381,-2130643751,1052313365,2130739751,-1057124921)),
++                ("HS", 10000, -3, .70, (879880799,-182504420,153415543,433286151,-210336249))):
++            band = Band.from_params(frequency, gain, q, True, kind)
++            self.assertEqual(band.vector, expected)
++            self.assertEqual(band.kind, kind)
++            typ, f, g, quality = decode_typed(band.vector)
++            self.assertEqual(typ, kind)
++            self.assertAlmostEqual(f, frequency, delta=.02)
++            self.assertAlmostEqual(g, gain, places=4)
++            self.assertAlmostEqual(quality, q, places=4)
++            self.assertAlmostEqual(band.response_db(1), gain if kind == "LS" else 0, places=3)
++            self.assertAlmostEqual(band.response_db(-1), gain if kind == "HS" else 0, places=3)
++            v = list(band.vector)
++            v[2] += 10000000
++            self.assertFalse(valid(v))
++        self.assertEqual(filter_kind(coefficients(105, 0, .7, "LS")), "PK")
++        with self.assertRaises(MixerError):
++            coefficients(105, 5, 1.1, "LS")
++        with self.assertRaises(MixerError):
++            coefficients(1000, 5, 1, "bad")
++
++    def test_full_profiles_and_readback_match(self):
++        candidates = tuple(p for _, _, p in HEADPHONE_PRESETS)
++        for i, p in enumerate(candidates):
++            self.assertTrue(p.requires_shelves)
++            self.assertEqual(len([b for b in p.bands if b.kind != "PK"]), 2)
++            self.assertEqual(Profile.from_json(p.to_json()), p)
++            self.assertTrue(all(b.enabled for b in p.bands))
++            self.policy.apply(p)
++            live = self.policy.read()
++            self.assertTrue(live.shelves)
++            self.assertEqual(live.profile, p.with_headroom())
++            self.assertEqual(matching_profile(live.profile, candidates), (i, True))
++            self.policy.apply(p, auto=False)
++            self.assertEqual(matching_profile(self.policy.read().profile, candidates), (i, False))
++            self.assertFalse(self.policy.read().enabled)
++        custom = candidates[-1]
++        self.assertAlmostEqual(preamp_db(custom.preamp), -4, places=5)
++        self.assertEqual(custom.bands[0].kind, "LS")
++        self.assertEqual(custom.bands[5].kind, "HS")
++
++    def test_old_kernel_rejects_shelves_without_writes(self):
++        # An absent/off/malformed capability must prevent shelf writes
++        # before muting the DSP or changing the preamp.
++        marker = self.backend.controls.pop(SHELVES)
++        self.assertFalse(self.policy.read().shelves)
++        p = HEADPHONE_PRESETS[2][2]
++        for cap in (None, replace(marker, values=(0,)),
++                    replace(marker, values=(1, 1))):
++            if cap is not None:
++                self.backend.controls[SHELVES] = cap
++            with self.assertRaises(MixerError):
++                self.policy.apply(p)
++            with self.assertRaises(MixerError):
++                self.policy.set_band(0, p.bands[0])
++            self.assertEqual(self.backend.writes, [])
++        self.policy.apply(PRESETS[2][2])
++        self.assertEqual(self.policy.read().profile, PRESETS[2][2])
++
++    def test_profile_identity_after_external_change(self):
++        p = HEADPHONE_PRESETS[2][2]
++        self.policy.apply(p, auto=False)
++        adjusted = replace(p, preamp=preamp_value(-11))
++        self.backend.write(PREAMP, (adjusted.preamp,))
++        live = self.policy.read().profile
++        self.assertEqual(matching_profile(live, [p, adjusted]), (1, False))
++        self.assertEqual(matching_profile(live, [p]), (0, True))
++        self.backend.write(band_name(8, "Switch"), (0,))
++        self.assertEqual(matching_profile(self.policy.read().profile, [p, adjusted]),
++                         (None, False))
++
++    def test_saved_shelf_profiles_roundtrip(self):
++        p = HEADPHONE_PRESETS[2][2]
++        with tempfile.TemporaryDirectory() as d:
++            store = ProfileStore(Path(d)/"profiles.json")
++            store.save("old PK profile", PRESETS[2][2])
++            store.save("DT990 full", p)
++            self.assertEqual(ProfileStore(store.path).load(),
++                             {"old PK profile": PRESETS[2][2], "DT990 full": p})
++            self.assertEqual(matching_profile(p, list(store.load().values())), (1, False))
++
++
+ class CairoGraphTests(unittest.TestCase):
+     def test_draw_at_multiple_widths(self):
+         try:
+@@ -181,11 +266,12 @@
+             ctx = cairo.Context(surface)
+             ctx.set_source_rgb(.13, .13, .15)
+             ctx.paint()
+-            for enabled in (False, True):
+-                plot = draw(ctx, width, 245, PRESETS[4][2], enabled, 1,
+-                            (.93, .93, .95), (.95, .42, .13))
+-                self.assertGreater(plot.width, 0)
+-                self.assertGreater(plot.height, 0)
++            for profile in (PRESETS[4][2], HEADPHONE_PRESETS[2][2]):
++                for enabled in (False, True):
++                    plot = draw(ctx, width, 245, profile, enabled, 1,
++                                (.93, .93, .95), (.95, .42, .13))
++                    self.assertGreater(plot.width, 0)
++                    self.assertGreater(plot.height, 0)
+ 
+ 
+ if __name__ == "__main__":
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -785,3 +785,42 @@
+ 
+ msgid "20 ms · fixed ±1 PCM scale · peak dBFS"
+ msgstr "20 ms · фиксирана PCM скала ±1 · пик в dBFS"
++
++msgid "Filter type must be PK, LS or HS."
++msgstr "Типът на филтъра трябва да е PK, LS или HS."
++
++msgid "Low/high shelf filters require kernel patch 0006."
++msgstr "Филтрите LS/HS изискват пач 0006 за ядрото."
++
++msgid "DT 990 · Old earpads (full)"
++msgstr "DT 990 · Стари наушници (пълен)"
++
++msgid "DT 990 · New earpads (full)"
++msgstr "DT 990 · Нови наушници (пълен)"
++
++msgid "DT 990 · Custom (full)"
++msgstr "DT 990 · Потребителски (пълен)"
++
++msgid "PK: peak · LS: low shelf · HS: high shelf. Q: 0.1–10 (PK), 0.1–1 (LS/HS)."
++msgstr "PK: пиков · LS: нискочестотен shelf · HS: високочестотен shelf. Q: 0,1–10 (PK), 0,1–1 (LS/HS)."
++
++msgid "Filter type"
++msgstr "Тип филтър"
++
++msgid "Example settings, including supplied DT 990 profiles. Applying a profile keeps the global PEQ switch unchanged."
++msgstr "Примерни настройки, включително предоставените профили за DT 990. Прилагането на профил не променя общия превключвател на еквалайзера."
++
++msgid "Current hardware profile"
++msgstr "Текущ хардуерен профил"
++
++msgid "Peak filters only. Install kernel patch 0006 for shelf filters."
++msgstr "Само пикови филтри. За LS/HS инсталирайте пач 0006 за ядрото."
++
++msgid "Choose profile…"
++msgstr "Избор на профил…"
++
++msgid "Custom settings"
++msgstr "Потребителски настройки"
++
++msgid "%s · adjusted preamp"
++msgstr "%s · променено предусилване"
+--- a/README.md
++++ b/README.md
+@@ -329,5 +329,6 @@
+ ## Hardware parametric equalizer
+ 
+ The **PEQ** tab requires the SB1550 kernel patches 0003, 0004 and 0005,
+-in that order. Other cards or older drivers show an unavailable page and
++in that order. Patch 0006 enables per-band PK/LS/HS selection. Other cards
++or older drivers show an unavailable page and
+ can still use the stock tone controls. See [PEQ usage](docs/peq.md).
+--- a/docs/peq.md
++++ b/docs/peq.md
+@@ -3,12 +3,16 @@
+ Requires the 0003, 0004 and 0005 emu10k1 patches, in order. The 0005
+ driver exposes 22 controls by name: 10 signed coefficient vectors,
+ 10 band switches, a global bypass and an attenuation-only preamp.
++The optional 0006 patch adds LS/HS coefficients and a read-only
++`PEQ Shelf Filters` capability marker. On 0005, the app continues to
++support PK filters and refuses shelf writes before altering hardware.
+ The old “PEQ Test” controls are not used by this page.
+ 
+ The PEQ operates on the front stereo PCM mix at the fixed 48 kHz DSP rate.
+ The analog PCM profile has been verified with the *single-band* driver
+-on headphones and the optical output. The ten-band driver requires
+-separate hardware testing. RAW IEC958 bypasses the relevant DSP path.
++on headphones and the optical output; ten-band PK filters have since
++been confirmed on the same PCM route. Shelf filters require hardware
++verification with patch 0006. RAW IEC958 bypasses the relevant DSP path.
+ This is not a measurement of the speaker/headphone frequency response
+ or a PipeWire filter. The bass/treble tab is independent.
+ 
+@@ -17,8 +21,13 @@
+ - Global PEQ switch bypasses the whole chain including preamp, without
+   losing any individual settings.
+ - Manual controls are frequency 20–20,000 Hz, gain −12…+12 dB, Q 0.1–10.
+-  Some extreme combinations cannot be represented in signed Q2.30 and
+-  are rejected without writing coefficients.
++  PK (peak), LS (low shelf) and HS (high shelf) are selectable per band
++  when supported. Shelves use Q 0.1–1, not the RBJ slope parameter S.
++  Selecting a shelf clamps Q to 1 if necessary. Some extreme
++  combinations cannot be represented in signed Q2.30 and are rejected
++  without writing coefficients. A zero-dB shelf is indistinguishable
++  from a flat peak in hardware; its editor type is remembered only
++  while that vector is unchanged during the current session.
+ - The graph calculates the combined response from read-back quantized
+   coefficients and includes preamp. Numbered points show individual
+   band gains. Drag a point to preview frequency and gain; the driver
+@@ -28,24 +37,34 @@
+ - Typing or stepping controls changes one band; use its switch to enable
+   or bypass it. External changes are reflected on refresh.
+ - Automatic headroom defaults on. An edit that may boost the signal
+-  first lowers the preamp, using the sum of positive band gains plus
+-  a 3 dB reserve as a conservative estimate. The app does not
++  first lowers the preamp, using the sum of individual band gain bounds (including possible
++  shelf overshoot) plus a 3 dB reserve as a conservative estimate. The app does not
+   automatically raise preamp when reducing or bypassing individual
+   bands. Explicit profile application can set the stored preamp.
+   This cannot guarantee that extreme transients never clip and cannot
+   repair upstream clipping from the stock mixer/tone stage.
+ - Presets are original starting points, not Creative factory settings
+-  or calibrated speaker/headphone corrections. Choose a preset and
++  or calibrated speaker/headphone corrections. The three full DT 990
++  examples use the supplied old/new earpad and custom parameters,
++  including LS and HS. Their specified preamps are kept in the preset;
++  automatic headroom may use more attenuation. Choose a preset and
+   click Apply profile. The global PEQ switch is preserved; if a profile
+   write fails, the chain is left bypassed. Flat resets all bands and
+   preamp to neutral. Profiles do not contain output-routing settings.
++  The current hardware profile is identified by exact coefficient and
++  switch readback. A different preamp is explicitly marked as adjusted.
++  Unmatched settings are shown as custom; selecting an unapplied
++  profile in the chooser never changes the hardware status.
+ - Save current PEQ under a unique name. Profiles are stored as exact
+   integer vectors and preamp in
+   `$XDG_CONFIG_HOME/audigy-control/peq-profiles.json` (normally
+   `~/.config/audigy-control/peq-profiles.json`). Save and delete are
+   explicit, and existing names are not overwritten. Mock mode stores
+   profiles only in memory. Loading the application does not write
+-  hardware or automatically apply a profile.
++  hardware or automatically apply a profile. The JSON format remains
++  version 1; older PK profiles work unchanged, and shelf vectors are
++  decoded directly. Older application versions may not be able to read
++  a profile file containing shelf vectors.
+ - Pycairo with the PyGObject foreign-Cairo adapter enables the graph.
+   Without it the manual controls and profiles remain available.
+ 

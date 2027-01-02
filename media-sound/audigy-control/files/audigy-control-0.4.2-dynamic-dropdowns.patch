@@ -1,0 +1,332 @@
+--- a/README.md
++++ b/README.md
+@@ -271,6 +271,11 @@
+ with a colored stripe: blue optical, green analog, amber both, gray muted.
+ The bitmap is rendered directly through StatusNotifierItem IconPixmap.
+ 
++Dropdowns use separate native factories for the selected value and the
++popup list. Popup width is measured from the translated labels in the current
++font and limited to the available window width. Long names wrap rather than
++being truncated; the layout is recalculated when a list opens.
++
+ The unmaximized window width and height plus maximized state are stored in
+ `${XDG_CONFIG_HOME:-$HOME/.config}/audigy-control/window.json`.
+ This works both when launched from the source directory and when installed,
+--- a/meson.build
++++ b/meson.build
+@@ -14,6 +14,7 @@
+   'audigy_control/card_status.py',
+   'audigy_control/card_ui.py',
+   'audigy_control/page_ui.py',
++  'audigy_control/choice_ui.py',
+   'audigy_control/system_audio.py',
+   'audigy_control/system_ui.py',
+   'audigy_control/meter.py',
+--- /dev/null
++++ b/audigy_control/choice_ui.py
+@@ -0,0 +1,136 @@
++"""Shared native combo/list factories with adaptive, readable popup labels.
++
++Keep the selected value compact in the row, while letting the popup measure
++the full model. Never rely on GtkDropDown/AdwComboRow private children.
++"""
++from __future__ import annotations
++
++import math
++import weakref
++
++
++def popup_width(natural_pixels, window_pixels, char_pixels):
++    """Return a label width and its natural-width character cap.
++
++    All sizes are logical pixels. Reserve room for padding, checkmark and
++    compositor placement. On an unallocated window, use a font-relative
++    fallback; the actual available width is recalculated when the list maps.
++    """
++    char_pixels = max(1.0, char_pixels)
++    if window_pixels > 0:
++        budget = max(1, window_pixels - min(112, window_pixels // 4))
++        chars = max(1, math.floor(budget / char_pixels))
++    else:
++        chars = 56
++        budget = max(1, int(chars * char_pixels))
++    width = max(1, math.ceil(min(natural_pixels, budget)))
++    return width, chars
++
++
++def _fit_popup(owner, label):
++    from gi.repository import Pango
++
++    root = owner.get_root()
++    available = root.get_width() if root is not None else 0
++    context = label.get_pango_context()
++    metrics = context.get_metrics(None, None)
++    char_pixels = max(metrics.get_approximate_char_width(),
++                      metrics.get_approximate_digit_width()) / Pango.SCALE
++
++    # Measure real translated strings with the current font, not len(text).
++    # Profile names, virtual devices and connected monitors can change.
++    layout = label.create_pango_layout("")
++    model = owner.get_model()
++    natural = 1
++    # Once a string reaches the width budget, measuring further items
++    # cannot increase the popup. This also handles very long profiles.
++    limit, _ = popup_width(float("inf"), available, char_pixels)
++    if model is not None:
++        for i in range(model.get_n_items()):
++            item = model.get_item(i)
++            if item is not None:
++                layout.set_text(item.get_string(), -1)
++                natural = max(natural, layout.get_pixel_size()[0])
++                if natural >= limit:
++                    break
++    width, chars = popup_width(natural, available, char_pixels)
++    label.set_max_width_chars(chars)
++    label.set_size_request(width, -1)
++
++
++def _factory(owner, popup):
++    from gi.repository import Gtk, Pango
++
++    factory = Gtk.SignalListItemFactory()
++    owner_ref = weakref.ref(owner)
++
++    def fit(label):
++        choice = owner_ref()
++        if choice is not None:
++            _fit_popup(choice, label)
++
++    def selected(item, *_args):
++        row = item.get_child()
++        if row is not None:
++            image = row.get_last_child()
++            # Preserve a selection indicator and reserve its space.
++            image.set_opacity(1 if item.get_selected() else 0)
++
++    def setup(_factory, item):
++        label = Gtk.Label(xalign=0, hexpand=True, wrap=True,
++                          wrap_mode=Pango.WrapMode.WORD_CHAR,
++                          ellipsize=Pango.EllipsizeMode.NONE)
++        label.set_use_markup(False)
++        label.set_use_underline(False)
++        if popup:
++            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
++            image = Gtk.Image.new_from_icon_name("object-select-symbolic")
++            image.set_valign(Gtk.Align.CENTER)
++            image.set_opacity(0)
++            row.append(label)
++            row.append(image)
++            item.set_child(row)
++            item.connect("notify::selected", selected)
++            label.connect("map", fit)
++        else:
++            # Compact natural size, but allow line wrapping and expansion.
++            label.set_max_width_chars(40)
++            item.set_child(label)
++
++    def bind(_factory, item):
++        child = item.get_child()
++        label = child.get_first_child() if popup else child
++        value = item.get_item().get_string()
++        label.set_text(value)
++        label.set_tooltip_text(value)
++        if popup:
++            fit(label)
++            selected(item)
++
++    def unbind(_factory, item):
++        child = item.get_child()
++        label = child.get_first_child() if popup else child
++        label.set_text("")
++        label.set_tooltip_text(None)
++        if popup:
++            child.get_last_child().set_opacity(0)
++
++    factory.connect("setup", setup)
++    factory.connect("bind", bind)
++    factory.connect("unbind", unbind)
++    return factory
++
++
++def readable_choice(widget):
++    """Configure either a Gtk.DropDown or an Adw.ComboRow of strings."""
++    widget.set_factory(_factory(widget, popup=False))
++    widget.set_list_factory(_factory(widget, popup=True))
++    return widget
++
++
++def dropdown(values):
++    from gi.repository import Gtk
++
++    widget = readable_choice(Gtk.DropDown.new_from_strings(list(values)))
++    widget.set_hexpand(True)
++    return widget
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -21,6 +21,7 @@
+ from .autostart import autostart_enabled, set_autostart
+ from .shortcuts_ui import ShortcutsWindow
+ from .page_ui import WidePreferencesPage
++from .choice_ui import dropdown, readable_choice
+ from .tone import PRESETS, PRESET_BY_MENU_ID, TonePolicy
+ from .peq_ui import PeqPanel
+ 
+@@ -166,7 +167,7 @@
+             if len(self.widgets) == 1:
+                 self.row.set_activatable_widget(self.widgets[0])
+         elif state.type == ENUMERATED:
+-            widget = Gtk.DropDown.new_from_strings(list(state.choices))
++            widget = dropdown(state.choices)
+             self.widgets.append(widget)
+             suffix(self.row, widget)
+             widget.connect("notify::selected", self.enum_changed)
+@@ -242,9 +243,9 @@
+             title=_("Tone presets"),
+             description=_("Audigy Control presets · FX8010 hardware · not Creative EAX. "
+                           "Values are steps relative to 20, not dB."))
+-        self.row = Adw.ComboRow(title=_("Tone preset"),
+-                                model=Gtk.StringList.new(
+-                                    [p.title for p in PRESETS] + [_("Custom")]))
++        self.row = readable_choice(Adw.ComboRow(
++            title=_("Tone preset"),
++            model=Gtk.StringList.new([p.title for p in PRESETS] + [_("Custom")])))
+         group.add(self.row)
+         warning = Gtk.Label(
+             label=_("Boosts can clip loud signals. Start at a low playback level. "
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -10,6 +10,7 @@
+ from gi.repository import Adw, Gtk
+ 
+ from .backend import MixerError
++from .choice_ui import readable_choice
+ from .peq import (Band, FREQUENCIES, MIN_DB, PRESETS, PeqPolicy, ProfileStore,
+                   preamp_db)
+ from .peq_graph import draw
+@@ -244,7 +245,7 @@
+ 
+         profiles = Adw.PreferencesGroup(title=_("PEQ presets and profiles"),
+             description=_("Original starting points, not Creative factory presets. Applying a profile keeps the global PEQ switch unchanged."))
+-        self.profile_row = Adw.ComboRow(title=_("Preset or saved profile"))
++        self.profile_row = readable_choice(Adw.ComboRow(title=_("Preset or saved profile")))
+         profiles.add(self.profile_row)
+         self.profile_row.connect("notify::selected", lambda *_: self.profile_selection())
+         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, homogeneous=True)
+--- a/audigy_control/system_ui.py
++++ b/audigy_control/system_ui.py
+@@ -5,11 +5,12 @@
+ import math
+ import time
+ from concurrent.futures import ThreadPoolExecutor
+-from gi.repository import Adw, GLib, Gtk, Pango
++from gi.repository import Adw, GLib, Gtk
+ from .system_audio import PulseBackend, MockPulseBackend, audigy_monitors
+ from .meter import PeakMeter
+ from .scope_graph import mock_frame
+ from .page_ui import WidePreferencesPage
++from .choice_ui import dropdown
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -24,24 +25,6 @@
+ def suffix(r, w):
+     w.set_valign(Gtk.Align.CENTER)
+     r.add_suffix(w)
+-
+-def dropdown(values):
+-    w = Gtk.DropDown.new_from_strings(values)
+-    w.set_hexpand(True)
+-    factory = Gtk.SignalListItemFactory()
+-    def setup(_factory, item):
+-        label = Gtk.Label(xalign=0, hexpand=True)
+-        label.set_ellipsize(Pango.EllipsizeMode.END)
+-        label.set_max_width_chars(50)
+-        item.set_child(label)
+-    def bind(_factory, item):
+-        value = item.get_item().get_string()
+-        item.get_child().set_text(value)
+-        item.get_child().set_tooltip_text(value)
+-    factory.connect("setup", setup)
+-    factory.connect("bind", bind)
+-    w.set_factory(factory)
+-    return w
+ 
+ def set_label(widget, value):
+     if widget.get_label() != value:
+--- /dev/null
++++ b/tests/test_choice_ui.py
+@@ -0,0 +1,74 @@
++"""Popup width arithmetic and optional native GTK/factory checks."""
++import unittest
++
++from audigy_control.choice_ui import popup_width
++
++
++class PopupWidthTests(unittest.TestCase):
++    def test_short_labels_keep_natural_width(self):
++        for size in (320, 640, 1280, 1920):
++            self.assertEqual(popup_width(140, size, 8)[0], 140)
++
++    def test_long_labels_expand_with_window(self):
++        widths = [popup_width(1100, size, 9)[0] for size in (320, 640, 1280)]
++        self.assertEqual(widths, [240, 528, 1100])
++
++    def test_character_limit_tracks_font_and_window(self):
++        self.assertLess(popup_width(700, 500, 14)[1],
++                        popup_width(700, 500, 7)[1])
++        self.assertLess(popup_width(700, 320, 9)[1],
++                        popup_width(700, 900, 9)[1])
++
++    def test_no_window_allocation_yet(self):
++        self.assertEqual(popup_width(900, 0, 10), (560, 56))
++        self.assertEqual(popup_width(100, 0, 10), (100, 56))
++
++    def test_extremely_small_width(self):
++        self.assertEqual(popup_width(1000, 1, 0), (1, 1))
++
++
++try:
++    import gi
++    gi.require_version("Gtk", "4.0")
++    gi.require_version("Adw", "1")
++    from gi.repository import Adw, Gtk, Pango
++    from audigy_control.choice_ui import dropdown, readable_choice
++    HAS_GTK = True
++except (ImportError, ValueError):
++    HAS_GTK = False
++
++
++@unittest.skipUnless(HAS_GTK, "GTK4/libadwaita not available")
++class NativeChoiceTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        if not Gtk.init_check():
++            raise unittest.SkipTest("No GTK display")
++        Adw.init()
++
++    def test_native_choice_factory_is_separate_and_wraps_popup(self):
++        values = ["Директен", "Ярък звук · -2 / +7",
++                  "CA0108/CA10300 [Sound Blaster Audigy Series] (SB1550 Audigy 5/Rx) — Digital Stereo",
++                  "A" * 256, "Потребителски <&>"]
++        widgets = [
++            dropdown(values),
++            readable_choice(Adw.ComboRow(title="PEQ",
++                                         model=Gtk.StringList.new(values))),
++        ]
++        for widget in widgets:
++            with self.subTest(widget=widget):
++                self.assertIsNot(widget.get_factory(), widget.get_list_factory())
++                widget.set_selected(3)
++                self.assertEqual(widget.get_selected_item().get_string(), values[3])
++                widget.set_model(Gtk.StringList.new(values[:2]))
++                widget.set_selected(1)
++                self.assertEqual(widget.get_selected_item().get_string(), values[1])
++
++    def test_fit_popup_uses_pango_and_width_cap(self):
++        from audigy_control.choice_ui import _fit_popup
++        value = "Много дълго име на аудиоустройство " * 20
++        widget = dropdown([value])
++        label = Gtk.Label(wrap=True, ellipsize=Pango.EllipsizeMode.NONE)
++        _fit_popup(widget, label)
++        self.assertEqual(label.get_max_width_chars(), 56)
++        self.assertGreater(label.get_size_request()[0], 0)

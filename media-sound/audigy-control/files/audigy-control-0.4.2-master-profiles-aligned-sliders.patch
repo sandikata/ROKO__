@@ -1,0 +1,736 @@
+--- a/README.md
++++ b/README.md
+@@ -120,6 +120,22 @@
+ 
+ Older kernels with the initial P17V controls still support output profiles;
+ the extra mixer gain remains unavailable until patch 0007 is installed.
++
++**Remember DSP master per output** is an additional opt-in setting. Existing
++profiles are preserved; their missing Master values are not guessed.
++At a low listening level, select each exclusive output, set the shared
++DSP Master to the desired level for that output, and save its current profile
++again. The profile rows now show the saved Master percentage. Once both
++profiles have compatible saved levels, enable this option and automatic
++profile application. Master is then restored before the destination is
++unmuted, including CLI/tray/global shortcuts. The saved values are explicit
++snapshots, not automatically updated by keyboard volume changes. Resave
++after making a permanent adjustment. Both and Mute all do not restore
++Master; changing the option itself never writes hardware. If a control
++is unavailable or its range changes, re-save the profiles before opting in.
++This is the ALSA DSP Master, not an external speaker amplifier or a
++guarantee of safe sound level; raw paths and other software may bypass or
++change it.
+ 
+ ## Tests
+ 
+--- a/audigy_control/output_profiles.py
++++ b/audigy_control/output_profiles.py
+@@ -12,13 +12,14 @@
+ from pathlib import Path
+ import tempfile
+ 
+-from .backend import MixerError, validate
++from .backend import INTEGER, MixerError, validate
+ from .model import I2S, SPDIF, OUTPUTS, SWITCH, VOLUME, OutputPolicy
+ from .peq import MASTER, PeqPolicy, Profile
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+ MIXER_GAIN = "I2S Mixer"
++DSP_MASTER = "Master Playback Volume"
+ REFERENCE = 207
+ TESTED_MAX = 223  # 0x20: highest confirmed on this SB1550 so far
+ MODES = {"headphones": (True, False), "speakers": (False, True)}
+@@ -43,6 +44,46 @@
+ def check_boost(output, mixer):
+     if mixer is not None and max(output) > REFERENCE and max(mixer) > REFERENCE:
+         raise MixerError(_("Use extra gain in only one I2S stage to reduce clipping risk."))
++
++
++@dataclass(frozen=True)
++class MasterLevel:
++    minimum: int
++    maximum: int
++    values: tuple
++
++    def to_json(self):
++        return {"min": self.minimum, "max": self.maximum, "values": list(self.values)}
++
++    @classmethod
++    def from_json(cls, raw):
++        if not isinstance(raw, dict):
++            raise ValueError("invalid DSP master")
++        lo, hi, values = raw.get("min"), raw.get("max"), raw.get("values")
++        if (type(lo) is not int or type(hi) is not int or
++                not 0 <= lo < hi <= 0x7fffffff or
++                not isinstance(values, list) or len(values) not in (1, 2) or
++                any(type(v) is not int or not lo <= v <= hi for v in values)):
++            raise ValueError("invalid DSP master")
++        return cls(lo, hi, tuple(values))
++
++    @classmethod
++    def from_control(cls, state):
++        if state.type != INTEGER:
++            raise MixerError(_("Unexpected DSP master format."))
++        try:
++            level = cls.from_json({"min": state.minimum, "max": state.maximum,
++                                   "values": list(state.values)})
++        except ValueError as exc:
++            raise MixerError(_("Unexpected DSP master format.")) from exc
++        return level
++
++    def values_for(self, state):
++        live = self.from_control(state)
++        if (live.minimum, live.maximum, len(live.values)) != (
++                self.minimum, self.maximum, len(self.values)):
++            raise MixerError(_("DSP master format changed. Save both output profiles again."))
++        return validate(state, self.values)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -51,11 +92,13 @@
+     mixer: tuple | None = None
+     peq: Profile | None = None
+     peq_enabled: bool = False
++    master: MasterLevel | None = None
+ 
+     def to_json(self):
+         return {"volume": list(self.volume), "mixer": self.mixer,
+                 "peq": self.peq.to_json() if self.peq is not None else None,
+-                "peq_enabled": self.peq_enabled}
++                "peq_enabled": self.peq_enabled,
++                "master": self.master.to_json() if self.master is not None else None}
+ 
+     @classmethod
+     def from_json(cls, raw):
+@@ -73,7 +116,8 @@
+         if mixer is not None:
+             check_tested(mixer)
+         check_boost(volume, mixer)
+-        return cls(volume, mixer, peq, raw["peq_enabled"])
++        master = None if raw.get("master") is None else MasterLevel.from_json(raw["master"])
++        return cls(volume, mixer, peq, raw["peq_enabled"], master)
+ 
+ 
+ class OutputProfileStore:
+@@ -87,29 +131,39 @@
+         self.card = (card.id, card.name)
+         self.mock = mock
+         self.enabled = False
++        self.remember_master = False
+         self.snapshots = {}
+ 
+     def load(self):
++        enabled, snapshots, _ = self.load_settings()
++        return enabled, snapshots
++
++    def load_settings(self):
+         if self.mock:
+-            return self.enabled, dict(self.snapshots)
++            return self.enabled, dict(self.snapshots), self.remember_master
+         try:
+             if not self.path.exists():
+-                return False, {}
++                return False, {}, False
+             if self.path.stat().st_size > 128 * 1024:
+                 raise ValueError("too large")
+             raw = json.loads(self.path.read_text(encoding="utf-8"))
+             if (raw.get("version") != 1 or raw.get("card") != list(self.card)
+                     or type(raw.get("enabled")) is not bool
++                    or type(raw.get("remember_master", False)) is not bool
+                     or not isinstance(raw.get("profiles"), dict)
+                     or not set(raw["profiles"]).issubset(MODES)):
+                 raise ValueError("invalid output profiles")
+-            return raw["enabled"], {k: Snapshot.from_json(v) for k, v in raw["profiles"].items()}
++            return (raw["enabled"], {k: Snapshot.from_json(v) for k, v in raw["profiles"].items()},
++                    raw.get("remember_master", False))
+         except (OSError, ValueError, TypeError, AttributeError, MixerError) as exc:
+             raise MixerError(_("Could not read output profiles.")) from exc
+ 
+-    def save(self, enabled, snapshots):
++    def save(self, enabled, snapshots, remember_master=None):
++        if remember_master is None:
++            _, _, remember_master = self.load_settings()
+         if self.mock:
+             self.enabled, self.snapshots = bool(enabled), dict(snapshots)
++            self.remember_master = bool(remember_master)
+             return
+         temp = None
+         try:
+@@ -118,6 +172,7 @@
+                                              prefix=".output-", delete=False) as f:
+                 temp = Path(f.name)
+                 json.dump({"version": 1, "card": self.card, "enabled": bool(enabled),
++                           "remember_master": bool(remember_master),
+                            "profiles": {k: v.to_json() for k, v in snapshots.items()}}, f,
+                           indent=2, ensure_ascii=False)
+                 f.write("\n")
+@@ -134,8 +189,8 @@
+                     pass
+ 
+     def set_enabled(self, value):
+-        _, snapshots = self.load()
+-        self.save(value, snapshots)
++        _, snapshots, remember_master = self.load_settings()
++        self.save(value, snapshots, remember_master)
+ 
+ 
+ class ProfiledOutputPolicy(OutputPolicy):
+@@ -156,7 +211,6 @@
+         if output != MIXER_GAIN:
+             return super().read_volume(output)
+         state = self.backend.read(MIXER_GAIN + VOLUME)
+-        from .backend import INTEGER
+         if (state.type != INTEGER or len(state.values) != 2 or
+                 state.minimum != 0 or state.maximum != 255):
+             raise MixerError(_("Unexpected I2S mixer gain format."))
+@@ -175,6 +229,21 @@
+         if actual.values != values:
+             raise MixerError(_("Hardware did not accept the requested value."))
+ 
++    def master_levels_ready(self, snapshots):
++        """Refuse opt-in until both destinations have explicit, compatible levels."""
++        if any(mode not in snapshots or snapshots[mode].master is None for mode in MODES):
++            raise MixerError(_("Save both output profiles again with their desired DSP master levels."))
++        state = self.backend.read(DSP_MASTER)
++        for mode in MODES:
++            snapshots[mode].master.values_for(state)
++        return state
++
++    def set_remember_master(self, enabled):
++        profiles_enabled, snapshots, _ = self.store.load_settings()
++        if enabled:
++            self.master_levels_ready(snapshots)
++        self.store.save(profiles_enabled, snapshots, enabled)
++
+     def capture(self, mode):
+         if mode not in MODES or self.mode() != MODES[mode]:
+             raise MixerError(_("Select this output alone before saving its profile."))
+@@ -192,10 +261,20 @@
+             peq = None
+         else:
+             peq = PeqPolicy(self.backend).read()
+-        enabled, snapshots = self.store.load()
++        enabled, snapshots, remember_master = self.store.load_settings()
++        # Capture the stock Master even while opt-in is off, without writing it.
++        # This lets users prepare both profiles before automatic restoration.
++        try:
++            master_state = self.backend.read(DSP_MASTER)
++            master = MasterLevel.from_control(master_state)
++            master.values_for(master_state)
++        except MixerError:
++            if remember_master:
++                raise
++            master = None
+         snapshots[mode] = Snapshot(volume, mixer, peq.profile if peq else None,
+-                                   peq.enabled if peq else False)
+-        self.store.save(enabled, snapshots)
++                                   peq.enabled if peq else False, master)
++        self.store.save(enabled, snapshots, remember_master)
+ 
+     def set_enabled(self, output, enabled, exclusive=False):
+         if output not in OUTPUTS:
+@@ -214,7 +293,10 @@
+         mode = next((name for name, state in MODES.items() if state == desired), None)
+         if mode is None:
+             return super().set_mode(*desired)
+-        enabled, snapshots = self.store.load()
++        enabled, snapshots, remember_master = self.store.load_settings()
++        master_state = None
++        if enabled and remember_master:
++            master_state = self.master_levels_ready(snapshots)
+         profile = snapshots.get(mode) if enabled else None
+         if profile is None:
+             return super().set_mode(*desired)
+@@ -252,4 +334,10 @@
+         if profile.peq is not None:
+             peq_policy.apply(profile.peq, auto=True)
+             peq_policy.set_master(profile.peq_enabled, auto=True)
++        if master_state is not None:
++            # Write after PEQ and output gain, while both gates are still muted.
++            values = profile.master.values_for(master_state)
++            self.backend.write(DSP_MASTER, values)
++            if self.backend.read(DSP_MASTER).values != values:
++                raise MixerError(_("Hardware did not accept the requested value."))
+         super().set_mode(*desired)
+--- a/audigy_control/page_ui.py
++++ b/audigy_control/page_ui.py
+@@ -1,7 +1,7 @@
+ """Full-width, scrollable content pages using native libadwaita groups."""
+ from __future__ import annotations
+ 
+-from gi.repository import Gtk
++from gi.repository import Adw, Gtk, Pango
+ 
+ 
+ class WidePreferencesPage(Gtk.Box):
+@@ -33,3 +33,56 @@
+         group.set_hexpand(True)
+         group.set_halign(Gtk.Align.FILL)
+         self.content.append(group)
++
++
++class SliderRow(Adw.PreferencesRow):
++    """Two equal-width columns, so translated titles never move the slider.
++
++    The native group/list styling is retained without ActionRow's
++    content-dependent suffix allocation. Stereo controls share the right
++    column; they do not push titles or mono rows out of alignment.
++    """
++    def __init__(self, title):
++        super().__init__(title=title, activatable=False, selectable=False)
++        self.set_size_request(-1, 50)
++        self.columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
++                               homogeneous=True, spacing=12, hexpand=True)
++        for side in ("start", "end"):
++            getattr(self.columns, "set_margin_" + side)(12)
++        for side in ("top", "bottom"):
++            getattr(self.columns, "set_margin_" + side)(8)
++        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
++                       valign=Gtk.Align.CENTER)
++        self.title_label = Gtk.Label(label=title, xalign=0, wrap=True,
++                                     wrap_mode=Pango.WrapMode.WORD_CHAR)
++        text.append(self.title_label)
++        self.subtitle_label = Gtk.Label(xalign=0, wrap=True,
++                                        wrap_mode=Pango.WrapMode.WORD_CHAR)
++        self.subtitle_label.add_css_class("dim-label")
++        self.subtitle_label.add_css_class("caption")
++        self.subtitle_label.set_visible(False)
++        text.append(self.subtitle_label)
++        self.controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
++                                homogeneous=True, spacing=12, hexpand=True,
++                                valign=Gtk.Align.CENTER)
++        self.columns.append(text)
++        self.columns.append(self.controls)
++        self.set_child(self.columns)
++
++    def set_subtitle(self, subtitle):
++        self.subtitle_label.set_text(subtitle)
++        self.subtitle_label.set_visible(bool(subtitle))
++
++    def add_slider(self, slider):
++        lane = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, hexpand=True)
++        slider.set_hexpand(True)
++        slider.set_valign(Gtk.Align.CENTER)
++        # Match the readout column on every slider row, even when its value
++        # changes between 100%, +16, -12, or the unavailable dash.
++        label = Gtk.Label(label="—", xalign=1, width_chars=8, max_width_chars=8,
++                          ellipsize=Pango.EllipsizeMode.END, valign=Gtk.Align.CENTER)
++        label.add_css_class("numeric")
++        lane.append(slider)
++        lane.append(label)
++        self.controls.append(lane)
++        return label
+--- a/audigy_control/system_ui.py
++++ b/audigy_control/system_ui.py
+@@ -9,7 +9,7 @@
+ from .system_audio import PulseBackend, MockPulseBackend, audigy_monitors
+ from .meter import PeakMeter
+ from .scope_graph import mock_frame
+-from .page_ui import WidePreferencesPage
++from .page_ui import WidePreferencesPage, SliderRow
+ from .choice_ui import dropdown
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+@@ -47,16 +47,14 @@
+             self.mute.connect("toggled", lambda w: self.change("mute", w.get_active()))
+             self.controls.append(self.mute)
+             if obj.channels:
+-                r = row(_("Volume"))
++                r = SliderRow(_("Volume"))
+                 self.rows.append(r)
+                 group.add(r)
+                 self.vol = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+                 self.vol.set_draw_value(False)
+                 self.vol.set_hexpand(True)
+                 self.vol.set_size_request(140, -1)
+-                self.label = Gtk.Label(width_chars=6, xalign=1)
+-                suffix(r, self.vol)
+-                suffix(r, self.label)
++                self.label = r.add_slider(self.vol)
+                 self.vol.connect("value-changed", self.volume_changed)
+                 self.controls.append(self.vol)
+             else:
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -20,7 +20,7 @@
+ from .icons import icon_root, icon_file
+ from .autostart import autostart_enabled, set_autostart
+ from .shortcuts_ui import ShortcutsWindow
+-from .page_ui import WidePreferencesPage
++from .page_ui import WidePreferencesPage, SliderRow
+ from .choice_ui import dropdown, readable_choice
+ from .tone import PRESETS, PRESET_BY_MENU_ID, TonePolicy
+ from .peq_ui import PeqPanel
+@@ -76,13 +76,9 @@
+         self.scales = []
+         self.labels = []
+         for index, name in enumerate((_("Left"), _("Right"))):
+-            row = action_row(name)
++            row = SliderRow(name)
+             slider = scale(0, 207)
+-            label = Gtk.Label(label="—", xalign=1)
+-            label.set_width_chars(7)
+-            label.add_css_class("numeric")
+-            suffix(row, slider)
+-            suffix(row, label)
++            label = row.add_slider(slider)
+             self.group.add(row)
+             self.scales.append(slider)
+             self.labels.append(label)
+@@ -167,12 +163,10 @@
+         self.group.add(row)
+         self.scales, self.labels = [], []
+         for i, title in enumerate((_("Left"), _("Right"))):
+-            row = action_row(title)
++            row = SliderRow(title)
+             slider = scale(0, 255)
+             slider.add_mark(REFERENCE, Gtk.PositionType.BOTTOM, None)
+-            label = Gtk.Label(xalign=1, width_chars=7)
+-            suffix(row, slider)
+-            suffix(row, label)
++            label = row.add_slider(slider)
+             self.group.add(row)
+             self.scales.append(slider)
+             self.labels.append(label)
+@@ -228,6 +222,12 @@
+         row.set_activatable_widget(self.toggle)
+         group.add(row)
+         self.toggle.connect("notify::active", self.changed)
++        self.master_row = action_row(_("Remember DSP master per output"))
++        self.master_toggle = Gtk.Switch()
++        suffix(self.master_row, self.master_toggle)
++        self.master_row.set_activatable_widget(self.master_toggle)
++        group.add(self.master_row)
++        self.master_toggle.connect("notify::active", self.master_changed)
+         self.rows = {}
+         for mode, title in (("headphones", _("Headphones")), ("speakers", _("Speakers"))):
+             row = action_row(title)
+@@ -241,15 +241,36 @@
+         old = self.window.updating
+         self.window.updating = True
+         try:
+-            enabled, snapshots = self.window.output_store.load()
++            enabled, snapshots, remember_master = self.window.output_store.load_settings()
+             current = self.window.policy.mode()
+             self.toggle.set_sensitive(True)
+             self.toggle.set_active(enabled)
++            self.master_toggle.set_active(remember_master)
++            try:
++                self.window.policy.master_levels_ready(snapshots)
++                ready = True
++                self.master_row.set_subtitle(_("Restore the saved DSP master before enabling the output."))
++            except MixerError as error:
++                ready = False
++                self.master_row.set_subtitle(str(error))
++            # Always allow switching the option OFF to recover from a changed
++            # or unavailable control; require both valid levels before ON.
++            self.master_toggle.set_sensitive(ready or remember_master)
+             for mode, (row, save) in self.rows.items():
+-                row.set_subtitle(_("Saved output profile") if mode in snapshots else _("No saved output profile"))
++                snap = snapshots.get(mode)
++                subtitle = _("Saved output profile") if snap is not None else _("No saved output profile")
++                if snap is not None and snap.master is not None:
++                    shown = " / ".join(f"{percent(v, snap.master.minimum, snap.master.maximum)}%"
++                                       for v in snap.master.values)
++                    subtitle += " · " + _("DSP master: %s") % shown
++                elif snap is not None:
++                    subtitle += " · " + _("DSP master not saved")
++                row.set_subtitle(subtitle)
+                 save.set_sensitive(current == MODES[mode])
+         except MixerError:
+             self.toggle.set_sensitive(False)
++            self.master_toggle.set_sensitive(False)
++            self.master_row.set_subtitle(_("Control unavailable"))
+             for row, save in self.rows.values():
+                 row.set_subtitle(_("Control unavailable"))
+                 save.set_sensitive(False)
+@@ -259,6 +280,10 @@
+     def changed(self, widget, _param):
+         if not self.window.updating:
+             self.window.perform(lambda: self.window.output_store.set_enabled(widget.get_active()))
++
++    def master_changed(self, widget, _param):
++        if not self.window.updating:
++            self.window.perform(lambda: self.window.policy.set_remember_master(widget.get_active()))
+ 
+     def capture(self, key):
+         self.window.perform(lambda: self.window.policy.capture(key))
+@@ -271,7 +296,7 @@
+         self.name = state.name
+         self.kind = state.type
+         self.centered = centered
+-        self.row = action_row(title)
++        self.row = SliderRow(title) if state.type == INTEGER else action_row(title)
+         group.add(self.row)
+         self.widgets, self.labels = [], []
+         if state.type == BOOLEAN:
+@@ -289,14 +314,9 @@
+             widget.connect("notify::selected", self.enum_changed)
+         else:
+             for index in range(len(state.values)):
+-                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, hexpand=True)
+-                label = Gtk.Label(xalign=0)
+-                label.add_css_class("caption")
+                 widget = scale(state.minimum, state.maximum)
+                 widget.set_size_request(110, -1)
+-                box.append(label)
+-                box.append(widget)
+-                suffix(self.row, box)
++                label = self.row.add_slider(widget)
+                 widget.connect("value-changed", self.integer_changed, index)
+                 self.widgets.append(widget)
+                 self.labels.append(label)
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -905,3 +905,24 @@
+ 
+ msgid "Unknown output"
+ msgstr "Неизвестен изход"
++
++msgid "Unexpected DSP master format."
++msgstr "Неочакван формат на основния DSP регулатор."
++
++msgid "DSP master format changed. Save both output profiles again."
++msgstr "Форматът на основния DSP регулатор е променен. Запазете отново двата профила."
++
++msgid "Save both output profiles again with their desired DSP master levels."
++msgstr "Запазете отново двата профила с желаната основна сила на звука за всеки изход."
++
++msgid "Remember DSP master per output"
++msgstr "Запомняй основната сила на звука за всеки изход"
++
++msgid "Restore the saved DSP master before enabling the output."
++msgstr "Възстановяване на запазеното DSP ниво преди включване на изхода."
++
++msgid "DSP master: %s"
++msgstr "Основен DSP регулатор: %s"
++
++msgid "DSP master not saved"
++msgstr "Основният DSP регулатор не е запазен"
+--- a/tests/test_output_profiles.py
++++ b/tests/test_output_profiles.py
+@@ -6,7 +6,7 @@
+ from audigy_control.backend import MockBackend, MixerError
+ from audigy_control.model import I2S, SPDIF, SWITCH, VOLUME
+ from audigy_control.output_profiles import (OutputProfileStore, ProfiledOutputPolicy,
+-    MIXER_GAIN, Snapshot, volume_label, slider_limit)
++    MIXER_GAIN, Snapshot, volume_label, slider_limit, DSP_MASTER)
+ from audigy_control.peq import PeqPolicy, dt990_profile, flat_profile
+ 
+ 
+@@ -105,3 +105,134 @@
+         self.policy.set_mode(True, True)
+         with self.assertRaises(MixerError):
+             self.policy.capture("speakers")
++
++
++class MasterProfileTests(unittest.TestCase):
++    def setUp(self):
++        self.backend = MockBackend(extended=True)
++        self.store = OutputProfileStore(self.backend.card, mock=True)
++        self.policy = ProfiledOutputPolicy(self.backend, self.store)
++
++    def prepare(self):
++        self.backend.write(DSP_MASTER, (1,))
++        self.policy.capture("speakers")
++        self.policy.set_mode(True, False)
++        self.backend.write(DSP_MASTER, (100,))
++        self.policy.capture("headphones")
++        self.store.set_enabled(True)
++        self.backend.writes.clear()
++
++    def test_requires_explicit_saved_levels_for_both_modes(self):
++        self.store.save(True, {"speakers": Snapshot((207, 207)),
++                               "headphones": Snapshot((207, 207))})
++        with self.assertRaises(MixerError):
++            self.policy.set_remember_master(True)
++        self.assertFalse(self.store.load_settings()[2])
++        self.assertEqual(self.backend.writes, [])
++
++    def test_master_is_opt_in(self):
++        self.prepare()
++        self.assertFalse(self.store.load_settings()[2])
++        self.policy.set_mode(False, True)
++        self.assertEqual(self.backend.read(DSP_MASTER).values, (100,))
++        self.assertFalse(any(name == DSP_MASTER for name, _ in self.backend.writes))
++
++    def test_master_restored_after_mute_and_before_destination_enable(self):
++        self.prepare()
++        self.policy.set_remember_master(True)
++        self.assertEqual(self.backend.writes, [])
++        self.policy.set_output("speakers")
++        self.assertEqual(self.backend.read(DSP_MASTER).values, (1,))
++        self.assertEqual(self.backend.writes[0], (I2S + SWITCH, (0,)))
++        self.assertEqual(self.backend.writes[-2:], [(DSP_MASTER, (1,)), (SPDIF + SWITCH, (1,))])
++        self.backend.writes.clear()
++        self.policy.set_output("headphones")
++        self.assertEqual(self.backend.writes[0], (SPDIF + SWITCH, (0,)))
++        self.assertEqual(self.backend.writes[-2:], [(DSP_MASTER, (100,)), (I2S + SWITCH, (1,))])
++
++    def test_master_failure_leaves_both_muted(self):
++        self.prepare()
++        self.policy.set_remember_master(True)
++        original = self.backend.write
++        def fail(name, values):
++            if name == DSP_MASTER:
++                raise MixerError("master write failed")
++            return original(name, values)
++        self.backend.write = fail
++        with self.assertRaises(MixerError):
++            self.policy.set_output("speakers")
++        self.assertEqual(self.policy.mode(), (False, False))
++
++    def test_master_change_format_fails_before_mute(self):
++        self.prepare()
++        self.policy.set_remember_master(True)
++        original = self.backend.controls[DSP_MASTER]
++        self.backend.controls[DSP_MASTER] = replace(original, maximum=200)
++        with self.assertRaises(MixerError):
++            self.policy.set_output("speakers")
++        self.assertEqual(self.backend.writes, [])
++        self.assertEqual(self.policy.mode(), (True, False))
++        self.policy.set_remember_master(False)
++        self.assertFalse(self.store.load_settings()[2])
++
++    def test_master_locked_fails_before_mute(self):
++        self.prepare()
++        self.policy.set_remember_master(True)
++        self.backend.controls[DSP_MASTER] = replace(self.backend.controls[DSP_MASTER], writable=False)
++        with self.assertRaises(MixerError):
++            self.policy.set_output("speakers")
++        self.assertEqual(self.backend.writes, [])
++
++    def test_missing_control_legacy_profiles(self):
++        del self.backend.controls[DSP_MASTER]
++        self.policy.capture("speakers")
++        self.assertIsNone(self.store.load()[1]["speakers"].master)
++        self.policy.set_mode(True, False)
++        self.policy.capture("headphones")
++        self.store.set_enabled(True)
++        with self.assertRaises(MixerError):
++            self.policy.set_remember_master(True)
++        self.policy.set_output("speakers")
++        self.assertEqual(self.policy.mode(), (False, True))
++
++    def test_master_preserved_in_both_or_muted_or_profiles_disabled(self):
++        self.prepare()
++        self.policy.set_remember_master(True)
++        self.policy.set_mode(True, True)
++        self.policy.set_mode(False, False)
++        self.assertFalse(any(name == DSP_MASTER for name, _ in self.backend.writes))
++        self.store.set_enabled(False)
++        self.assertTrue(self.store.load_settings()[2])
++        self.policy.set_output("speakers")
++        self.assertEqual(self.backend.read(DSP_MASTER).values, (100,))
++
++    def test_master_roundtrip_and_backward_compatible_json(self):
++        import json
++        self.prepare()
++        self.policy.set_remember_master(True)
++        enabled, snapshots, remember_master = self.store.load_settings()
++        with tempfile.TemporaryDirectory() as tmp:
++            path = Path(tmp) / "output.json"
++            disk = OutputProfileStore(self.backend.card, path=path)
++            disk.save(enabled, snapshots, remember_master)
++            self.assertEqual(disk.load_settings(), (enabled, snapshots, remember_master))
++            disk.set_enabled(False)
++            self.assertTrue(disk.load_settings()[2])
++            # Recreate actual pre-patch v1 schema, without master keys.
++            old = json.loads(path.read_text())
++            del old["remember_master"]
++            for value in old["profiles"].values():
++                del value["master"]
++            path.write_text(json.dumps(old))
++            enabled, snapshots, remember_master = disk.load_settings()
++            self.assertFalse(remember_master)
++            self.assertIsNone(snapshots["speakers"].master)
++            self.assertEqual(snapshots["speakers"].volume, (207, 207))
++            self.assertIsNotNone(snapshots["headphones"].peq)
++
++    def test_invalid_master_values_rejected(self):
++        for value in (True, 101, -1):
++            raw = Snapshot((207, 207)).to_json()
++            raw["master"] = {"min": 0, "max": 100, "values": [value]}
++            with self.assertRaises(ValueError):
++                Snapshot.from_json(raw)
+--- a/tests/test_page_ui.py
++++ b/tests/test_page_ui.py
+@@ -5,8 +5,8 @@
+     import gi
+     gi.require_version("Gtk", "4.0")
+     gi.require_version("Adw", "1")
+-    from gi.repository import Adw, Gdk, Gtk
+-    from audigy_control.page_ui import WidePreferencesPage
++    from gi.repository import Adw, Gdk, GLib, Gtk
++    from audigy_control.page_ui import WidePreferencesPage, SliderRow
+     HAS_GTK = True
+ except (ImportError, ValueError):
+     HAS_GTK = False
+@@ -38,5 +38,66 @@
+         self.assertIs(page.scroll.get_child().get_child(), page.content)
+ 
+ 
++    def test_slider_rows_have_identical_column_and_readout_policies(self):
++        for title in ("Left", "Основен DSP регулатор", "A very long translated title " * 5):
++            row = SliderRow(title)
++            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
++            label = row.add_slider(scale)
++            self.assertTrue(row.columns.get_homogeneous())
++            self.assertTrue(row.controls.get_homogeneous())
++            self.assertTrue(row.title_label.get_wrap())
++            self.assertEqual(label.get_width_chars(), 8)
++            self.assertEqual(label.get_max_width_chars(), 8)
++            self.assertTrue(scale.get_hexpand())
++            row.set_subtitle("Unavailable")
++            self.assertTrue(row.subtitle_label.get_visible())
++            row.set_subtitle("")
++            self.assertFalse(row.subtitle_label.get_visible())
++
++    def test_slider_alignment_after_native_allocation(self):
++        import time
++        for width in (900, 1200):
++            with self.subTest(width=width):
++                window = Gtk.Window(default_width=width, default_height=400)
++                content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
++                window.set_child(content)
++                sliders = []
++                for title, count in (("Left", 1), ("Основен DSP регулатор", 1),
++                                     ("Много дълго заглавие " * 6, 2)):
++                    row = SliderRow(title)
++                    content.append(row)
++                    for index in range(count):
++                        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
++                        scale.set_draw_value(False)
++                        scale.set_size_request(110, -1)
++                        label = row.add_slider(scale)
++                        label.set_text("100%" if index == 0 else "+16")
++                        if index == 0:
++                            sliders.append(scale)
++                try:
++                    window.present()
++                    ctx = GLib.MainContext.default()
++                    deadline = time.monotonic() + 2.0
++                    while time.monotonic() < deadline and any(
++                            w.get_allocated_width() <= 1 for w in sliders):
++                        while ctx.pending():
++                            ctx.iteration(False)
++                        time.sleep(.01)
++                    self.assertTrue(all(w.get_allocated_width() > 1 for w in sliders))
++                    x = []
++                    for slider in sliders:
++                        ok, bounds = slider.compute_bounds(content)
++                        self.assertTrue(ok)
++                        x.append(bounds.get_x())
++                    self.assertLessEqual(max(x) - min(x), 1.0, x)
++                    self.assertEqual(sliders[0].get_allocated_width(),
++                                     sliders[1].get_allocated_width())
++                finally:
++                    window.destroy()
++                    ctx = GLib.MainContext.default()
++                    while ctx.pending():
++                        ctx.iteration(False)
++
++
+ if __name__ == "__main__":
+     unittest.main()

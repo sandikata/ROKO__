@@ -1,0 +1,814 @@
+--- a/README.md
++++ b/README.md
+@@ -127,7 +127,7 @@
+ - **Applications:** playback streams can move to another server-exposed sink;
+   recording streams can move to another source. Per-stream volume and mute.
+   States reflect server reports, not a physical signal measurement.
+-- **Live peak:** click a meter icon beside a device or playback stream.
++- **Live peak:** click the waveform icon beside a device or playback stream.
+   Device and stream meters read the associated monitor; a source meter
+   explicitly opens that source (including microphones if chosen). The
+   application processes short stereo PCM buffers in memory only, discards
+@@ -135,7 +135,14 @@
+   files, transmit audio or start meters automatically. Peak is approximate
+   dBFS of the monitor/converted PCM, not measurement at the physical jack.
+   The mock meter is clearly labeled, not real audio.
+-- The system backend refreshes only on its visible pages, runs pactl off the
++- **PEQ stereo waveform:** explicitly start the scope on an identified
++  Audigy stereo playback monitor. Two time-domain traces (20 ms at 48 kHz)
++  and independent PCM peak readings show L/R, not the processed hardware
++  output. Only the latest short display frame is retained in RAM; stopping,
++  hiding, changing pages or losing the selected monitor clears it. The
++  calculated frequency response is separate and shared by both channels.
++- The system backend refreshes only on its visible pages (including PEQ
++  when the scope is available), runs pactl off the
+   GTK main thread, serializes writes, and verifies stable object identity and
+   destination before routing (there remains an unavoidable server-side race
+   between query and command). If the server is absent, ALSA remains available.
+--- a/docs/peq.md
++++ b/docs/peq.md
+@@ -61,3 +61,19 @@
+ check global bypass and try deliberate low-level boosts with preamp.
+ Check that actual ALSA values match the application and test the optical
+ route using the PCM profile. Verify suspend/resume separately.
++
++## Stereo waveform
++
++The EQ frequency-response graph is calculated from the coefficient vectors.
++It represents the same response for both channels because the SB1550
++program uses shared coefficients and separate L/R delay histories.
++
++The optional stereo scope instead displays actual audio from the selected
++Audigy stereo playback monitor exposed by PipeWire, before the hardware
++PEQ/P17V controls. It opens only that monitor (selected by ALSA card
++metadata), never the default microphone. Each channel has a fixed ±1 PCM
++scale, a 20 ms trace sampled at 48 kHz, and a peak level in dBFS. Ordinary
++audio will not look like a pure sine wave. PCM is not written to disk.
++Switching pages, hiding or closing the window, rescanning or losing the
++monitor stops capture. No measurement starts automatically. Mock mode
++shows independent labeled synthetic traces and does not open audio devices.
+--- a/meson.build
++++ b/meson.build
+@@ -17,6 +17,8 @@
+   'audigy_control/system_audio.py',
+   'audigy_control/system_ui.py',
+   'audigy_control/meter.py',
++  'audigy_control/scope_graph.py',
++  'audigy_control/scope_ui.py',
+   'audigy_control/tray.py',
+   'audigy_control/tray_model.py',
+   'audigy_control/geometry.py',
+@@ -49,6 +51,8 @@
+   install_data('data/icons' / icon_subdir / 'io.github.roko.AudigyControl.png',
+                install_dir: get_option('datadir') / 'icons' / icon_subdir)
+ endforeach
++install_data('data/icons/hicolor/scalable/actions/audigy-waveform-symbolic.svg',
++             install_dir: get_option('datadir') / 'icons/hicolor/scalable/actions')
+ subdir('po')
+ gnome = import('gnome')
+ gnome.post_install(glib_compile_schemas: true, gtk_update_icon_cache: true)
+--- /dev/null
++++ b/po/POTFILES.in
+@@ -0,0 +1 @@
++audigy_control/scope_ui.py
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -740,3 +740,48 @@
+ 
+ msgid "Filter is outside the editor range. Apply a profile to reset it."
+ msgstr "Филтърът е извън диапазона за редактиране. Приложете профил, за да го нулирате."
++
++msgid "Start live peak measurement"
++msgstr "Стартиране на измерването на пиково ниво"
++
++msgid "Click the waveform icon beside a device or playback stream. Samples are discarded."
++msgstr "Натиснете иконата с вълна до устройство или поток за възпроизвеждане. Аудиопробите се изхвърлят."
++
++msgid "Stereo waveform"
++msgstr "Стерео осцилоскоп"
++
++msgid "L/R playback monitor · before the hardware PEQ and output gates."
++msgstr "Монитор на възпроизвеждането (ляв/десен канал) · преди хардуерния еквалайзер и превключвателите на изходите."
++
++msgid "Start waveform"
++msgstr "Пусни осцилоскопа"
++
++msgid "Stop waveform"
++msgstr "Спри осцилоскопа"
++
++msgid "Looking for an Audigy stereo monitor…"
++msgstr "Търсене на стерео монитор на Audigy…"
++
++msgid "No Audigy stereo playback monitor available"
++msgstr "Няма достъпен стерео монитор на Audigy"
++
++msgid "Waveform stopped"
++msgstr "Осцилоскопът е спрян"
++
++msgid "PCM monitor active"
++msgstr "Активен PCM монитор"
++
++msgid "Waiting for PCM…"
++msgstr "Изчакване на PCM сигнал…"
++
++msgid "Simulated waveform"
++msgstr "Симулирана вълнова форма"
++
++msgid "Left channel"
++msgstr "Ляв канал"
++
++msgid "Right channel"
++msgstr "Десен канал"
++
++msgid "20 ms · fixed ±1 PCM scale · peak dBFS"
++msgstr "20 ms · фиксирана PCM скала ±1 · пик в dBFS"
+--- a/audigy_control/meter.py
++++ b/audigy_control/meter.py
+@@ -1,17 +1,43 @@
+-"""Opt-in live peak meter: samples are discarded immediately, never saved."""
++"""Opt-in live PCM meters: at most one short display frame in memory."""
+ from __future__ import annotations
+ import array
+ import subprocess
++import sys
+ import threading
+ import time
+ 
+-def peak_pcm(data):
++SCOPE_RATE = 48000
++SCOPE_SAMPLES = 960  # last 20 ms of each 50 ms stereo buffer
++
++
++def pcm_samples(data):
+     samples = array.array("h")
+     samples.frombytes(data[:len(data) // 2 * 2])
+-    import sys
+     if sys.byteorder != "little":
+         samples.byteswap()
++    return samples
++
++
++def peak(samples):
+     return min(1.0, max((abs(n) for n in samples), default=0) / 32768)
++
++
++def peak_pcm(data):
++    return peak(pcm_samples(data))
++
++
++def stereo_frame(data):
++    samples = pcm_samples(data)
++    if len(samples) % 2:
++        samples.pop()
++    left, right = samples[::2], samples[1::2]
++    return (tuple(n / 32768 for n in left[-SCOPE_SAMPLES:]),
++            tuple(n / 32768 for n in right[-SCOPE_SAMPLES:]),
++            peak(left), peak(right))
++
++
++EMPTY_FRAME = ((), (), 0.0, 0.0)
++
+ 
+ class PeakMeter:
+     def __init__(self):
+@@ -19,6 +45,7 @@
+         self.process = None
+         self.generation = 0
+         self.value = 0.0
++        self.frame = EMPTY_FRAME
+         self.updated = 0.0
+         self.error = ""
+ 
+@@ -32,21 +59,24 @@
+                     pass
+             self.process = None
+             self.value = 0.0
++            self.frame = EMPTY_FRAME
+             self.updated = 0.0
+             self.error = ""
+ 
+-    def start(self, source, stream=None):
++    def start(self, source, stream=None, waveform=False):
+         self.stop()
+         with self.lock:
+             gen = self.generation
+-        cmd = ["parec", "--client-name=Audigy Control meter", "--stream-name=Peak meter",
+-               "--raw", "--format=s16le", "--rate=16000", "--channels=2",
++        rate = SCOPE_RATE if waveform else 16000
++        cmd = ["parec", "--client-name=Audigy Control meter",
++               "--stream-name=" + ("Stereo waveform" if waveform else "Peak meter"),
++               "--raw", "--format=s16le", "--rate=" + str(rate), "--channels=2",
+                "--latency-msec=80", "--device=" + source]
+         if stream is not None:
+             cmd.append("--monitor-stream=" + str(int(stream)))
+-        threading.Thread(target=self._read, args=(cmd, gen), daemon=True).start()
++        threading.Thread(target=self._read, args=(cmd, gen, rate, waveform), daemon=True).start()
+ 
+-    def _read(self, cmd, gen):
++    def _read(self, cmd, gen, rate, waveform):
+         proc = None
+         error = ""
+         try:
+@@ -56,21 +86,27 @@
+                     return
+                 self.process = proc
+             while True:
+-                data = proc.stdout.read(3200)  # 50 ms of stereo S16LE
++                data = proc.stdout.read(rate // 20 * 4)  # 50 ms of stereo S16LE
+                 if not data:
+                     error = "Meter stream ended or unavailable"
+                     break
++                frame = stereo_frame(data) if waveform else EMPTY_FRAME
++                value = max(frame[2:]) if waveform else peak_pcm(data)
+                 with self.lock:
+                     if gen != self.generation:
+                         break
+-                    self.value = peak_pcm(data)
++                    self.value = value
++                    self.frame = frame
+                     self.updated = time.monotonic()
+         except OSError as exc:
+             error = str(exc)
+         finally:
+             if proc is not None:
+                 if proc.poll() is None:
+-                    proc.terminate()
++                    try:
++                        proc.terminate()
++                    except ProcessLookupError:
++                        pass
+                     try:
+                         proc.wait(timeout=1)
+                     except subprocess.TimeoutExpired:
+@@ -86,3 +122,8 @@
+         with self.lock:
+             return (self.value if time.monotonic() - self.updated < 0.5 else 0.0,
+                     self.error)
++
++    def read_stereo(self):
++        with self.lock:
++            fresh = time.monotonic() - self.updated < 0.5 and not self.error
++            return (self.frame if fresh else EMPTY_FRAME, self.error)
+--- a/audigy_control/system_audio.py
++++ b/audigy_control/system_audio.py
+@@ -79,6 +79,9 @@
+     is_monitor: bool = False
+     app: str = ""
+     media: str = ""
++    alsa_card: int = -1
++    pulse_card: int = -1
++    monitor_sink: int = -1
+ 
+     @property
+     def key(self):
+@@ -155,10 +158,16 @@
+     is_monitor = bool(display_text(raw.get("monitor_of_sink_name")).casefold() not in ("", "n/a") or
+                       (0 <= integer(raw.get("monitor_of_sink")) < 4294967295) or
+                       name.endswith(".monitor"))
++    alsa_card = next((i for k in ("alsa.card", "api.alsa.pcm.card", "api.alsa.card")
++                      if (i := integer(props.get(k))) >= 0), -1)
++    pulse_card = integer(raw.get("card"))
++    monitor_sink = integer(raw.get("monitor_of_sink"))
++    if monitor_sink >= 4294967295:
++        monitor_sink = -1
+     return Endpoint(kind, idx, name, title, state, bool(raw.get("mute")), chans,
+                     target, serial, options(raw.get("ports")), active(raw.get("active_port")),
+                     options(raw.get("profiles")), active(raw.get("active_profile")),
+-                    mon, is_monitor, app, media)
++                    mon, is_monitor, app, media, alsa_card, pulse_card, monitor_sink)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -173,6 +182,28 @@
+ 
+     def find(self, key):
+         return next((x for x in self.endpoints if x.key == key), None)
++
++
++def audigy_monitors(snapshot, card_index):
++    """Match the selected ALSA card, never the default sink or a microphone."""
++    if card_index < 0:
++        return ()
++    cards = {c.index for c in snapshot.of("card") if c.alsa_card == card_index}
++    result = []
++    for sink in snapshot.of("sink"):
++        if sink.alsa_card >= 0:
++            matched = sink.alsa_card == card_index
++        else:
++            matched = sink.pulse_card in cards
++        if not matched or not display_text(sink.name) or len(sink.channels) != 2:
++            continue
++        monitor = next((s for s in snapshot.of("source") if s.is_monitor and
++                        display_text(s.name) and
++                        (s.monitor_sink < 0 or s.monitor_sink == sink.index) and
++                        s.name == (sink.monitor or sink.name + ".monitor")), None)
++        if monitor is not None:
++            result.append((sink, monitor))
++    return tuple(result)
+ 
+ 
+ def parse_snapshot(info, groups):
+@@ -267,7 +298,7 @@
+                             False, kw.pop("channels", (49152, 49152)),
+                             kw.pop("target", -1), str(idx), **kw)
+         self.objects = [
+-            obj("sink", 10, "audigy", "Sound Blaster Audigy RX", monitor="audigy.monitor",
++            obj("sink", 10, "audigy", "Sound Blaster Audigy RX", monitor="audigy.monitor", alsa_card=0,
+                 ports={"analog": "Analog stereo", "digital": "Digital stereo"}, port="analog"),
+             obj("sink", 11, "hdmi", "DisplayPort / HDMI", state="IDLE", monitor="hdmi.monitor"),
+             obj("source", 20, "mic", "Microphone", state="IDLE"),
+--- a/audigy_control/system_ui.py
++++ b/audigy_control/system_ui.py
+@@ -6,8 +6,9 @@
+ import time
+ from concurrent.futures import ThreadPoolExecutor
+ from gi.repository import Adw, GLib, Gtk, Pango
+-from .system_audio import PulseBackend, MockPulseBackend
++from .system_audio import PulseBackend, MockPulseBackend, audigy_monitors
+ from .meter import PeakMeter
++from .scope_graph import mock_frame
+ from .page_ui import WidePreferencesPage
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+@@ -83,8 +84,8 @@
+                 suffix(self.row, self.default)
+                 self.controls.append(self.default)
+             if obj.kind in ("sink", "source", "sink-input"):
+-                self.meter = Gtk.Button(icon_name="audio-volume-high-symbolic")
+-                self.meter.set_tooltip_text(_("Show live peak"))
++                self.meter = Gtk.Button(icon_name="audigy-waveform-symbolic")
++                self.meter.set_tooltip_text(_("Start live peak measurement"))
+                 self.meter.connect("clicked", lambda *_: owner.select_meter(self.key))
+                 suffix(self.row, self.meter)
+         if obj.stream:
+@@ -194,6 +195,12 @@
+         self.meter_key = None
+         self.meter_route = None
+         self.meter_page = None
++        self.scope = None
++        self.scope_monitor = None
++        peq = window.peq_panel
++        if peq is not None and peq.graph is not None:
++            from .scope_ui import StereoScope
++            self.scope = StereoScope(peq, dropdown, self.start_scope, self.stop_meter, mock)
+         for name, title, kinds in (
+             ("devices", _("Devices"), (("sink", _("Playback devices")), ("source", _("Recording devices")),
+                                        ("card", _("Card profiles")))),
+@@ -211,7 +218,7 @@
+             retry.connect("clicked", lambda *_: self.refresh())
+             page.add(info)
+             mg = Adw.PreferencesGroup(title=_("Live peak meter"),
+-                                       description=_("Start a meter on a device or playback stream. Samples are discarded."))
++                                       description=_("Click the waveform icon beside a device or playback stream. Samples are discarded."))
+             mrow = row(_("Meter stopped"))
+             bar = Gtk.LevelBar.new_for_interval(0, 1)
+             bar.set_size_request(130, -1)
+@@ -231,11 +238,14 @@
+         self.updating = False
+         self.handler = stack.connect("notify::visible-child-name", self.page_changed)
+         self.poll_timer = GLib.timeout_add(2500, self.poll)
+-        self.meter_timer = GLib.timeout_add(100, self.meter_tick)
++        self.meter_timer = GLib.timeout_add(50, self.meter_tick)
+         self.page_changed()
+ 
+     def visible(self):
+-        return self.window.get_visible() and self.stack.get_visible_child_name() in self.pages
++        page = self.stack.get_visible_child_name()
++        return self.window.get_visible() and (
++            page in self.pages or (page == "peq" and self.scope is not None
++                                    and self.window.peq_panel.state is not None))
+ 
+     def page_changed(self, *_):
+         if self.meter_key and self.stack.get_visible_child_name() != self.meter_page:
+@@ -270,6 +280,8 @@
+             for r in self.status.values():
+                 r.set_subtitle(str(exc))
+             self.stop_meter()
++            if self.scope:
++                self.scope.update_sources(())
+             return GLib.SOURCE_REMOVE
+         if not self.pending_actions:
+             self.render(snapshot)
+@@ -319,9 +331,19 @@
+                 self.panels[obj.key].update(obj, snapshot)
+             for name in self.status:
+                 self.status[name].set_subtitle(snapshot.server or _("Audio server connected"))
++            candidates = ()
++            if self.scope:
++                candidates = audigy_monitors(snapshot, self.window.backend.card.index)
++                self.scope.update_sources(candidates, snapshot.default_sink)
+             if self.meter_key:
+-                if self.resolve_meter(self.meter_key) != self.meter_route:
++                if self.meter_page == "peq":
++                    if not any(sink.key == self.meter_key and mon.key == self.scope_monitor
++                               and (mon.name, None) == self.meter_route
++                               for sink, mon in candidates):
++                        self.stop_meter()
++                elif self.resolve_meter(self.meter_key) != self.meter_route:
+                     self.stop_meter()
++            self.mark_meter()
+         finally:
+             self.updating = False
+ 
+@@ -373,9 +395,48 @@
+             _("Simulated peak") if self.mock else _("PCM peak · monitoring enabled"))
+         if not self.mock:
+             self.meter.start(*route)
++        self.mark_meter()
++
++    def start_scope(self, selection):
++        if not self.snapshot or self.scope is None:
++            return
++        chosen_sink, chosen_monitor = selection
++        candidates = audigy_monitors(self.snapshot, self.window.backend.card.index)
++        if not any(sink.key == chosen_sink.key and mon.key == chosen_monitor.key
++                   for sink, mon in candidates):
++            return
++        self.stop_meter()
++        self.meter_key = chosen_sink.key
++        self.scope_monitor = chosen_monitor.key
++        self.meter_route = (chosen_monitor.name, None)
++        self.meter_page = "peq"
++        self.scope.running()
++        if not self.mock:
++            self.meter.start(*self.meter_route, waveform=True)
++
++    def mark_meter(self):
++        for key, panel in self.panels.items():
++            button = getattr(panel, "meter", None)
++            if button is not None:
++                if key == self.meter_key and self.meter_page != "peq":
++                    button.add_css_class("suggested-action")
++                else:
++                    button.remove_css_class("suggested-action")
+ 
+     def meter_tick(self):
+         if self.meter_key and self.meter_page:
++            if (not self.window.get_visible()
++                    or self.stack.get_visible_child_name() != self.meter_page):
++                self.stop_meter()
++                return GLib.SOURCE_CONTINUE
++            if self.meter_page == "peq":
++                if self.window.peq_panel.state is None:
++                    self.stop_meter()
++                else:
++                    frame, error = ((mock_frame(time.monotonic()), "") if self.mock
++                                    else self.meter.read_stereo())
++                    self.scope.update(frame, error)
++                return GLib.SOURCE_CONTINUE
+             val, error = (0.25 + 0.22 * math.sin(time.monotonic() * 5), "") if self.mock else self.meter.read()
+             self.meter_bars[self.meter_page].set_value(max(0, min(1, val)))
+             if error:
+@@ -388,7 +449,10 @@
+ 
+     def stop_meter(self):
+         self.meter.stop()
+-        self.meter_key = self.meter_page = self.meter_route = None
++        self.meter_key = self.meter_page = self.meter_route = self.scope_monitor = None
++        if self.scope:
++            self.scope.stopped()
++        self.mark_meter()
+         for page in self.pages:
+             self.meter_labels[page].set_title(_("Meter stopped"))
+             self.meter_labels[page].set_subtitle("")
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -192,7 +192,7 @@
+         group.add(self.route)
+         self.body.append(group)
+ 
+-        graph_group = Adw.PreferencesGroup(title=_("Frequency response"))
++        graph_group = self.graph_group = Adw.PreferencesGroup(title=_("Frequency response"))
+         if HAS_CAIRO:
+             self.graph = ResponseGraph(self.select_band, self.commit_band)
+             frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -756,6 +756,18 @@
+                     assert window.backend.read(band_name(3, "Switch")).values == (1,)
+                     assert abs(peq.policy.read().profile.bands[3].params[0] - 300) < .02
+                     peq.master.set_active(False)
++                    pages = window.system_pages
++                    if pages.scope:
++                        pages.render(pages.backend.snapshot())
++                        assert pages.scope.selected() is not None
++                        pages.scope.clicked()
++                        assert pages.meter_page == "peq" and pages.scope.active
++                        pages.meter_tick()
++                        assert len(pages.scope.waves[0].samples) == 960
++                        assert pages.scope.waves[0].samples != pages.scope.waves[1].samples
++                        window.stack.set_visible_child_name("streams")
++                        assert not pages.scope.active and pages.meter_key is None
++                        assert not pages.scope.waves[0].samples
+                 except Exception:
+                     import traceback
+                     traceback.print_exc()
+--- /dev/null
++++ b/audigy_control/scope_graph.py
+@@ -0,0 +1,45 @@
++"""Fixed-scale stereo PCM waveform (not the hardware PEQ transfer curve)."""
++import math
++from .meter import SCOPE_RATE, SCOPE_SAMPLES
++
++
++def dbfs(value):
++    return f"{20 * math.log10(value):.1f} dBFS" if value > 0 else "−∞ dBFS"
++
++
++def mock_frame(t):
++    # Synthetic display only; no playback, process, or capture in mock mode.
++    left = tuple(.65 * math.sin(2*math.pi*(200*i/SCOPE_RATE + t))
++                 for i in range(SCOPE_SAMPLES))
++    right = tuple(.37 * math.sin(2*math.pi*(300*i/SCOPE_RATE + t + .25))
++                  for i in range(SCOPE_SAMPLES))
++    return left, right, max(map(abs, left)), max(map(abs, right))
++
++
++def draw_wave(ctx, width, height, samples, foreground, accent):
++    margin = 8
++    w = max(1, width - 2*margin)
++    h = max(1, height - 2*margin)
++    middle = margin + h/2
++    ctx.set_line_width(1)
++    for i in range(5):
++        x = margin + w*i/4
++        ctx.set_source_rgba(*foreground, .14)
++        ctx.move_to(x, margin); ctx.line_to(x, margin+h); ctx.stroke()
++    for i in range(5):
++        y = margin + h*i/4
++        ctx.set_source_rgba(*foreground, .35 if i == 2 else .12)
++        ctx.move_to(margin, y); ctx.line_to(margin+w, y); ctx.stroke()
++    if not samples:
++        return
++    ctx.save()
++    ctx.rectangle(margin, margin, w, h)
++    ctx.clip()
++    ctx.set_source_rgba(*accent, .96)
++    ctx.set_line_width(1.4)
++    for i, sample in enumerate(samples):
++        x = margin + w*i/max(1, len(samples)-1)
++        y = middle - h/2 * max(-1, min(1, sample))
++        (ctx.move_to if i == 0 else ctx.line_to)(x, y)
++    ctx.stroke()
++    ctx.restore()
+--- /dev/null
++++ b/audigy_control/scope_ui.py
+@@ -0,0 +1,150 @@
++"""Opt-in stereo waveform from the selected Audigy playback monitor."""
++from __future__ import annotations
++import gettext
++import os
++
++from gi.repository import Adw, Gtk
++
++from .scope_graph import dbfs, draw_wave
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++
++
++class Waveform(Gtk.DrawingArea):
++    def __init__(self, channel):
++        super().__init__(hexpand=True, content_height=100)
++        self.samples = ()
++        self.channel = channel
++        self.set_draw_func(self.render)
++
++    def sync(self, samples):
++        self.samples = samples
++        self.queue_draw()
++
++    def render(self, widget, ctx, width, height, *_args):
++        style = self.get_style_context()
++        fg = style.get_color()
++        found, accent = style.lookup_color("accent_color")
++        foreground = (fg.red, fg.green, fg.blue)
++        color = ((accent.red, accent.green, accent.blue) if found else (.21, .52, .89))
++        # R uses a contrasting, theme-aware foreground rather than relying
++        # on a particular dark/light color scheme; rows are labeled L and R.
++        draw_wave(ctx, width, height, self.samples, foreground,
++                  color if self.channel == 0 else foreground)
++
++
++class StereoScope:
++    def __init__(self, panel, dropdown, start, stop, mock):
++        self.start, self.stop, self.mock = start, stop, mock
++        self.sources = ()
++        self.active = False
++        self.group = Adw.PreferencesGroup(
++            title=_("Stereo waveform"),
++            description=_("L/R playback monitor · before the hardware PEQ and output gates."))
++        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, hexpand=True)
++        card.add_css_class("card")
++        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, hexpand=True)
++        for prop in ("top", "bottom", "start", "end"):
++            getattr(content, "set_margin_" + prop)(12)
++        card.append(content)
++        self.source = dropdown([])
++        content.append(self.source)
++        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
++        self.button = Gtk.Button(label=_("Start waveform"))
++        self.button.add_css_class("suggested-action")
++        self.button.set_sensitive(False)
++        self.button.connect("clicked", self.clicked)
++        self.source.connect("notify::selected", self.selection_changed)
++        controls.append(self.button)
++        self.status = Gtk.Label(label=_("Looking for an Audigy stereo monitor…"),
++                                xalign=1, wrap=True, hexpand=True)
++        self.status.add_css_class("dim-label")
++        self.status.add_css_class("caption")
++        controls.append(self.status)
++        content.append(controls)
++
++        self.waves, self.levels = [], []
++        for i, name in enumerate((_("Left channel"), _("Right channel"))):
++            line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
++            caption = Gtk.Label(label=name, xalign=0, hexpand=True)
++            caption.add_css_class("heading")
++            line.append(caption)
++            level = Gtk.Label(label="—", xalign=1)
++            level.add_css_class("numeric")
++            line.append(level)
++            content.append(line)
++            wave = Waveform(i)
++            content.append(wave)
++            self.waves.append(wave)
++            self.levels.append(level)
++        footer = Gtk.Label(label=_("20 ms · fixed ±1 PCM scale · peak dBFS"),
++                           xalign=1, wrap=True)
++        footer.add_css_class("dim-label")
++        footer.add_css_class("caption")
++        content.append(footer)
++        self.group.add(card)
++        panel.body.insert_child_after(self.group, panel.graph_group)
++
++    def selected(self):
++        index = self.source.get_selected()
++        return self.sources[index] if 0 <= index < len(self.sources) else None
++
++    def selection_changed(self, *_args):
++        self.button.set_sensitive(self.active or self.selected() is not None)
++
++    def update_sources(self, sources, default=""):
++        # Keep the user's choice through refresh; use the default only when
++        # it is a verified Audigy stereo sink and no prior choice survives.
++        old = self.selected()
++        before = tuple((sink.key, mon.key, sink.title) for sink, mon in self.sources)
++        self.sources = tuple(sources)
++        after = tuple((sink.key, mon.key, sink.title) for sink, mon in self.sources)
++        if before != after:
++            chosen = next((i for i, (sink, mon) in enumerate(self.sources)
++                           if old and (sink.key, mon.key) == (old[0].key, old[1].key)), None)
++            if chosen is None:
++                chosen = next((i for i, (sink, mon) in enumerate(self.sources)
++                               if sink.name == default), 0)
++            self.source.set_model(Gtk.StringList.new([sink.title for sink, mon in self.sources]))
++            if self.sources:
++                self.source.set_selected(chosen)
++        self.source.set_visible(bool(self.sources))
++        self.selection_changed()
++        if not self.active:
++            self.status.set_text(_("Waveform stopped") if self.selected() else
++                                 _("No Audigy stereo playback monitor available"))
++
++    def clicked(self, *_args):
++        if self.active:
++            self.stop()
++        elif self.selected():
++            self.start(self.selected())
++
++    def running(self):
++        self.active = True
++        self.button.set_label(_("Stop waveform"))
++        self.button.remove_css_class("suggested-action")
++        self.source.set_sensitive(False)
++        self.status.set_text(_("Simulated waveform") if self.mock else _("Waiting for PCM…"))
++
++    def update(self, frame, error=""):
++        left, right, lpeak, rpeak = frame
++        self.status.set_text(error or (_("Simulated waveform") if self.mock else
++                             _("PCM monitor active") if left else _("Waiting for PCM…")))
++        for wave, samples, level, value in zip(self.waves, (left, right),
++                                              self.levels, (lpeak, rpeak)):
++            wave.sync(samples)
++            level.set_label(dbfs(value) if samples else "—")
++
++    def stopped(self):
++        self.active = False
++        self.button.set_label(_("Start waveform"))
++        self.button.add_css_class("suggested-action")
++        self.source.set_sensitive(True)
++        self.selection_changed()
++        self.status.set_text(_("Waveform stopped") if self.selected() else
++                             _("No Audigy stereo playback monitor available"))
++        for wave, level in zip(self.waves, self.levels):
++            wave.sync(())
++            level.set_label("—")
+--- /dev/null
++++ b/data/icons/hicolor/scalable/actions/audigy-waveform-symbolic.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
++  <path d="M1 8h1c2.5 0 2.5-5 5-5s2.5 10 5 10c1.5 0 1.5-5 3-5" fill="none" stroke="#2e3436" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
++</svg>
+--- /dev/null
++++ b/tests/test_scope.py
+@@ -0,0 +1,99 @@
++import math
++import struct
++import time
++import unittest
++from dataclasses import replace
++from audigy_control.meter import EMPTY_FRAME, PeakMeter, stereo_frame, peak_pcm, SCOPE_SAMPLES
++from audigy_control.scope_graph import dbfs, mock_frame, draw_wave
++from audigy_control.system_audio import MockPulseBackend, Snapshot, audigy_monitors, parse_endpoint
++
++
++class ScopeTests(unittest.TestCase):
++    def test_signed_stereo_and_peaks(self):
++        data = struct.pack("<8h", -32768, 0, 16384, -8192, 0, 8192, -1, 0)
++        left, right, lpeak, rpeak = stereo_frame(data)
++        self.assertEqual(left, (-1, .5, 0, -1/32768))
++        self.assertEqual(right, (0, -.25, .25, 0))
++        self.assertEqual((lpeak, rpeak), (1, .25))
++        self.assertEqual(peak_pcm(data), 1)
++        self.assertEqual(stereo_frame(data + b'\x11\x22\x33'), (left, right, lpeak, rpeak))
++
++    def test_recent_window_bounded_and_peak_whole_buffer(self):
++        data = struct.pack("<hh", 32767, -16384) + struct.pack("<hh", 0, 0) * SCOPE_SAMPLES
++        left, right, lpeak, rpeak = stereo_frame(data)
++        self.assertEqual(len(left), SCOPE_SAMPLES)
++        self.assertEqual(len(right), SCOPE_SAMPLES)
++        self.assertFalse(any(left) or any(right))
++        self.assertAlmostEqual(lpeak, 32767/32768)
++        self.assertEqual(rpeak, .5)
++
++    def test_stop_and_freshness(self):
++        meter = PeakMeter()
++        meter.frame = mock_frame(.2)
++        meter.updated = time.monotonic()
++        self.assertNotEqual(meter.read_stereo()[0], EMPTY_FRAME)
++        meter.updated -= 1
++        self.assertEqual(meter.read_stereo(), (EMPTY_FRAME, ""))
++        meter.updated = time.monotonic()
++        meter.stop()
++        self.assertEqual(meter.frame, EMPTY_FRAME)
++        self.assertEqual(meter.read_stereo(), (EMPTY_FRAME, ""))
++        self.assertEqual(meter.read(), (0, ""))
++
++    def test_mock_stereo_display(self):
++        l, r, lp, rp = mock_frame(0)
++        self.assertEqual(len(l), SCOPE_SAMPLES)
++        self.assertNotEqual(l, r)
++        self.assertAlmostEqual(lp, .65, places=3)
++        self.assertAlmostEqual(rp, .37, places=3)
++        self.assertEqual(dbfs(1), "0.0 dBFS")
++        self.assertEqual(dbfs(.5), "-6.0 dBFS")
++        self.assertEqual(dbfs(0), "−∞ dBFS")
++
++    def test_route_selected_alsa_card_not_default(self):
++        snap = MockPulseBackend().snapshot()
++        snap = replace(snap, default_sink="hdmi")
++        routes = audigy_monitors(snap, 0)
++        self.assertEqual(len(routes), 1)
++        self.assertEqual((routes[0][0].name, routes[0][1].name), ("audigy", "audigy.monitor"))
++        self.assertEqual(audigy_monitors(snap, 1), ())
++        self.assertEqual(audigy_monitors(snap, -1), ())
++        # Missing monitor and non-stereo sink do not fall back to mic/HDMI.
++        for change in (replace(routes[0][0], monitor="mic"),
++                       replace(routes[0][0], channels=(1, 1, 1, 1)),
++                       replace(routes[0][0], monitor="missing"),
++                       replace(routes[0][0], alsa_card=1)):
++            altered = replace(snap, endpoints=tuple(change if o == routes[0][0] else o
++                                                     for o in snap.endpoints))
++            self.assertEqual(audigy_monitors(altered, 0), ())
++
++    def test_pipewire_device_card_metadata_fallback(self):
++        card = parse_endpoint("card", {"index": 150, "name": "alsa_card.pci-1234",
++                                       "properties": {"api.alsa.card": "3"}})
++        sink = parse_endpoint("sink", {"index": 80, "name": "alsa_output.pci-1234.analog-stereo",
++                                       "card": 150, "volume": {"front-left": {"value": 65536},
++                                                               "front-right": {"value": 65536}}})
++        mon = parse_endpoint("source", {"index": 81, "name": sink.name + ".monitor",
++                                        "monitor_of_sink": 80})
++        self.assertEqual(audigy_monitors(Snapshot((card, sink, mon)), 3), ((sink, mon),))
++        # Prefer the sink's own ALSA card when it reports one.
++        other = replace(sink, alsa_card=2)
++        self.assertEqual(audigy_monitors(Snapshot((card, other, mon)), 3), ())
++        wrong = replace(mon, monitor_sink=99)
++        self.assertEqual(audigy_monitors(Snapshot((card, sink, wrong)), 3), ())
++
++    def test_direct_alsa_metadata(self):
++        for key in ("alsa.card", "api.alsa.pcm.card", "api.alsa.card"):
++            raw = {"index": 80, "name": "test", "properties": {key: "0"}}
++            self.assertEqual(parse_endpoint("sink", raw).alsa_card, 0)
++
++    def test_draw(self):
++        try:
++            import cairo
++        except ImportError:
++            self.skipTest("Pycairo unavailable")
++        for width in (320, 900, 1440):
++            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, 100)
++            ctx = cairo.Context(surface)
++            for samples in ((), mock_frame(.3)[0], mock_frame(.3)[1]):
++                draw_wave(ctx, width, 100, samples, (.9, .9, .9), (.95, .4, .1))

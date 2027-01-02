@@ -1,0 +1,179 @@
+--- /dev/null
++++ b/audigy_control/page_ui.py
+@@ -0,0 +1,35 @@
++"""Full-width, scrollable content pages using native libadwaita groups."""
++from __future__ import annotations
++
++from gi.repository import Gtk
++
++
++class WidePreferencesPage(Gtk.Box):
++    """Like a PreferencesPage for our stack, but without its fixed-width clamp.
++
++    PreferencesGroup/ActionRow still provide the native Adwaita styling.
++    Horizontal scrolling is available only when the content cannot fit in a
++    narrow window; otherwise the viewport allocates the full available width.
++    """
++    def __init__(self):
++        super().__init__(orientation=Gtk.Orientation.VERTICAL,
++                         hexpand=True, vexpand=True)
++        self.scroll = Gtk.ScrolledWindow(
++            hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
++            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
++            hexpand=True, vexpand=True)
++        self.scroll.set_propagate_natural_width(False)
++        self.scroll.set_propagate_natural_height(False)
++        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
++                               spacing=24, hexpand=True)
++        self.content.set_margin_start(24)
++        self.content.set_margin_end(24)
++        self.content.set_margin_top(18)
++        self.content.set_margin_bottom(24)
++        self.scroll.set_child(self.content)
++        self.append(self.scroll)
++
++    def add(self, group):
++        group.set_hexpand(True)
++        group.set_halign(Gtk.Align.FILL)
++        self.content.append(group)
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -20,6 +20,7 @@
+ from .icons import icon_root, icon_file
+ from .autostart import autostart_enabled, set_autostart
+ from .shortcuts_ui import ShortcutsWindow
++from .page_ui import WidePreferencesPage
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -169,7 +170,7 @@
+             widget.connect("notify::selected", self.enum_changed)
+         else:
+             for index in range(len(state.values)):
+-                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
++                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, hexpand=True)
+                 label = Gtk.Label(xalign=0)
+                 label.add_css_class("caption")
+                 widget = scale(state.minimum, state.maximum)
+@@ -401,11 +402,11 @@
+         self.main.append(device)
+ 
+         self.make_stack()
+-        card = Adw.PreferencesPage()
++        card = WidePreferencesPage()
+         self.stack.add_titled(card, "card", _("Card"))
+         self.card_page = CardPage(self, card)
+ 
+-        outputs = Adw.PreferencesPage()
++        outputs = WidePreferencesPage()
+         self.stack.add_titled(outputs, "outputs", _("Outputs"))
+         if available:
+             profiles = Adw.PreferencesGroup(title=_("Output mode"))
+@@ -465,14 +466,14 @@
+             ("Master Playback Volume", _("DSP master"), False),
+         ])
+ 
+-        tone = Adw.PreferencesPage()
++        tone = WidePreferencesPage()
+         self.stack.add_titled(tone, "tone", _("Tone"))
+         self.add_controls(tone, _("Hardware tone control"), [
+             ("Tone Control - Switch", _("Enable tone control"), False),
+             ("Tone Control - Bass", _("Bass"), True),
+             ("Tone Control - Treble", _("Treble"), True),
+         ], _("Bass and treble are the stock FX8010 controls. Their effect depends on the active signal path."))
+-        mixer = Adw.PreferencesPage()
++        mixer = WidePreferencesPage()
+         self.stack.add_titled(mixer, "mixer", _("Mixer"))
+         self.add_controls(mixer, _("DSP channels"), [
+             (f"{name} Playback Volume", _(label), False)
+@@ -488,7 +489,7 @@
+                 ("LFE", "PCM LFE"), ("Side", "PCM side")
+             )
+         ])
+-        inputs = Adw.PreferencesPage()
++        inputs = WidePreferencesPage()
+         self.stack.add_titled(inputs, "inputs", _("Inputs"))
+         for name, label in (("Mic", "Microphone"), ("Line", "Line-in"), ("CD", "CD"), ("Aux", "Aux")):
+             controls = [(f"{name} Capture Switch", _("Capture enabled"), False),
+--- a/audigy_control/system_ui.py
++++ b/audigy_control/system_ui.py
+@@ -8,6 +8,7 @@
+ from gi.repository import Adw, GLib, Gtk, Pango
+ from .system_audio import PulseBackend, MockPulseBackend
+ from .meter import PeakMeter
++from .page_ui import WidePreferencesPage
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -199,7 +200,7 @@
+             ("streams", _("Applications"), (("sink-input", _("Playback streams")),
+                                              ("source-output", _("Recording streams")))),
+         ):
+-            page = Adw.PreferencesPage()
++            page = WidePreferencesPage()
+             self.pages[name] = page
+             stack.add_titled(page, name, title)
+             info = Adw.PreferencesGroup()
+@@ -214,6 +215,7 @@
+             mrow = row(_("Meter stopped"))
+             bar = Gtk.LevelBar.new_for_interval(0, 1)
+             bar.set_size_request(130, -1)
++            bar.set_hexpand(True)
+             suffix(mrow, bar)
+             stop = Gtk.Button(icon_name="media-playback-stop-symbolic")
+             stop.set_tooltip_text(_("Stop meter"))
+--- a/meson.build
++++ b/meson.build
+@@ -9,6 +9,7 @@
+   'audigy_control/ui.py',
+   'audigy_control/card_status.py',
+   'audigy_control/card_ui.py',
++  'audigy_control/page_ui.py',
+   'audigy_control/system_audio.py',
+   'audigy_control/system_ui.py',
+   'audigy_control/meter.py',
+--- /dev/null
++++ b/tests/test_page_ui.py
+@@ -0,0 +1,42 @@
++"""Optional native layout checks; skip on builders without a GTK display."""
++import unittest
++
++try:
++    import gi
++    gi.require_version("Gtk", "4.0")
++    gi.require_version("Adw", "1")
++    from gi.repository import Adw, Gdk, Gtk
++    from audigy_control.page_ui import WidePreferencesPage
++    HAS_GTK = True
++except (ImportError, ValueError):
++    HAS_GTK = False
++
++
++@unittest.skipUnless(HAS_GTK, "GTK4/libadwaita not available")
++class WidePageTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        if not Gtk.init_check():
++            raise unittest.SkipTest("No GTK display")
++        Adw.init()
++
++    def test_native_groups_fill_scrollable_content(self):
++        page = WidePreferencesPage()
++        group = Adw.PreferencesGroup(title="Mixer")
++        group.add(Adw.ActionRow(title="Master volume"))
++        page.add(group)
++        self.assertIs(page.content.get_first_child(), group)
++        self.assertTrue(group.get_hexpand())
++        self.assertEqual(group.get_halign(), Gtk.Align.FILL)
++        self.assertTrue(page.get_hexpand())
++        self.assertTrue(page.scroll.get_hexpand())
++        self.assertEqual(page.scroll.get_policy(),
++                         (Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC))
++        self.assertEqual(page.content.get_margin_start(), 24)
++        self.assertEqual(page.content.get_margin_end(), 24)
++        self.assertIsInstance(page.scroll.get_child(), Gtk.Viewport)
++        self.assertIs(page.scroll.get_child().get_child(), page.content)
++
++
++if __name__ == "__main__":
++    unittest.main()

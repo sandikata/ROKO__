@@ -1,0 +1,784 @@
+--- a/README.md
++++ b/README.md
+@@ -71,7 +71,8 @@
+ | ALSA element | SB1550 register | Type |
+ | --- | --- | --- |
+ | I2S Output Playback Switch | 0x7B | 1 Boolean |
+-| I2S Output Playback Volume | 0x84 (low 16 bits) | 2 integers, 0–207 |
++| I2S Output Playback Volume | 0x84 (low 16 bits) | 2 integers, 0–207; 0–255 with patch 0007 |
++| I2S Mixer Playback Volume | 0x71 (low 16 bits) | 2 integers, 0–255 with patch 0007 |
+ | IEC958 Output Playback Switch | 0x7A | 1 Boolean |
+ | IEC958 Output Playback Volume | 0x82 (low 16 bits) | 2 integers, 0–207 |
+ 
+@@ -86,6 +87,39 @@
+ > Use low listening levels when testing a new driver. Non-PCM AC3/DTS bitstream
+ > operation has not been validated; do not use attenuation on encoded streams.
+ > DSP tone and master controls may be bypassed by the active digital path.
++
++## I2S gain and automatic output profiles
++
++Kernel patch 0007 extends the original P17V I2S output volume and exposes
++the separate 10K-to-I2S mixer volume for the front stereo pair. The optical
++volume remains unchanged. This is digital gain, not a confirmed analog
++headphone amplifier mode. The original maximum (207, raw 0x30) is the
++100% reference. Higher values are displayed as positive raw steps, not dB.
++The application limits increases to 223 (raw 0x20, +16 steps), and rejects
++additional boost in both I2S stages at once. These restrictions are not a
++guarantee against clipping; reduce upstream signal level before raising gain.
++The tray volume increase stops at the original reference.
++
++To configure automatic output profiles:
++
++1. Select **Headphones** alone and adjust output level, optional I2S mixer gain
++   and PEQ. In **Outputs**, save the current headphones profile.
++2. Select **Speakers** alone and adjust optical level and PEQ for the speakers.
++   Save the current speakers profile.
++3. Enable **Apply saved profiles on switching**.
++
++The settings are stored per ALSA card in
++`$XDG_CONFIG_HOME/audigy-control/output-profiles-<card>.json` (defaults to
++`~/.config`). Selecting a saved exclusive mode from the GUI, tray or CLI
++restores its snapshot while both hardware outputs are muted. PEQ uses the
++existing automatic headroom calculation, which may lower a saved preamp.
++The shared PEQ cannot apply different curves to both simultaneous outputs;
++**Both** and **Mute all** do not load profiles. No automatic changes are
++made on startup, refresh, physical plug insertion or external mixer changes.
++Save again after adjusting a profile. No GPIO diagnostic switches are used.
++
++Older kernels with the initial P17V controls still support output profiles;
++the extra mixer gain remains unavailable until patch 0007 is installed.
+ 
+ ## Tests
+ 
+--- a/audigy_control/__main__.py
++++ b/audigy_control/__main__.py
+@@ -3,7 +3,8 @@
+ import sys
+ from . import __version__
+ from .backend import Alsa, MockBackend, AlsaBackend, MixerError
+-from .model import OUTPUTS, SWITCH, VOLUME, OutputPolicy
++from .model import OUTPUTS, SWITCH, VOLUME
++from .output_profiles import ProfiledOutputPolicy, OutputProfileStore
+ from .system_audio import PulseBackend, MockPulseBackend, AudioError
+ 
+ def main():
+@@ -33,7 +34,7 @@
+         backend = None
+         try:
+             backend = MockBackend() if args.mock else AlsaBackend(args.card)
+-            mode = OutputPolicy(backend).set_output(args.output)
++            mode = ProfiledOutputPolicy(backend, OutputProfileStore(backend.card, mock=args.mock)).set_output(args.output)
+             print(f"{backend.device}: {mode}")
+             return 0
+         except MixerError as exc:
+--- a/audigy_control/backend.py
++++ b/audigy_control/backend.py
+@@ -230,7 +230,7 @@
+ 
+ class MockBackend:
+     """In-memory replica of the controls observed on Rosen's SB1550."""
+-    def __init__(self):
++    def __init__(self, extended=False):
+         self.card = Card(0, "Audigy2", "SB Audigy 5/Rx [SB1550]", "Audigy2")
+         self.device = "mock:Audigy2"
+         self.controls = {}
+@@ -241,7 +241,10 @@
+         add("I2S Output Playback Switch", BOOLEAN, 1, (0,))
+         add("IEC958 Output Playback Switch", BOOLEAN, 1, (1,))
+         for name in ("I2S", "IEC958"):
+-            add(f"{name} Output Playback Volume", INTEGER, 207, (207, 207))
++            add(f"{name} Output Playback Volume", INTEGER,
++                255 if extended and name == "I2S" else 207, (207, 207))
++        if extended:
++            add("I2S Mixer Playback Volume", INTEGER, 255, (207, 207))
+         add("Master Playback Volume", INTEGER, 100, (100,))
+         add("Tone Control - Switch", BOOLEAN, 1, (0, 0))
+         for name in ("Bass", "Treble"):
+--- /dev/null
++++ b/audigy_control/output_profiles.py
+@@ -0,0 +1,255 @@
++"""Opt-in output snapshots and explicit, muted mode transitions.
++
++The P17V gain scale is not calibrated in dB. The old ceiling (207) is
++used as a reference, never as a claim about the absolute analog gain.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++import gettext
++import json
++import os
++from pathlib import Path
++import tempfile
++
++from .backend import MixerError, validate
++from .model import I2S, SPDIF, OUTPUTS, SWITCH, VOLUME, OutputPolicy
++from .peq import MASTER, PeqPolicy, Profile
++
++_ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
++                        fallback=True).gettext
++MIXER_GAIN = "I2S Mixer"
++REFERENCE = 207
++TESTED_MAX = 223  # 0x20: highest confirmed on this SB1550 so far
++MODES = {"headphones": (True, False), "speakers": (False, True)}
++
++
++def volume_label(value, minimum, maximum):
++    reference = min(maximum, REFERENCE)
++    if value > reference:
++        return "+%d" % (value - reference)
++    return "%d%%" % round(100 * (value - minimum) / max(1, reference - minimum))
++
++
++def slider_limit(state):
++    return min(state.maximum, max(TESTED_MAX, max(state.values)))
++
++
++def check_tested(values, previous=None):
++    if any(v > TESTED_MAX and (previous is None or v > previous[i]) for i, v in enumerate(values)):
++        raise MixerError(_("Gain above the tested range must be checked manually in ALSA."))
++
++
++def check_boost(output, mixer):
++    if mixer is not None and max(output) > REFERENCE and max(mixer) > REFERENCE:
++        raise MixerError(_("Use extra gain in only one I2S stage to reduce clipping risk."))
++
++
++@dataclass(frozen=True)
++class Snapshot:
++    volume: tuple
++    mixer: tuple | None = None
++    peq: Profile | None = None
++    peq_enabled: bool = False
++
++    def to_json(self):
++        return {"volume": list(self.volume), "mixer": self.mixer,
++                "peq": self.peq.to_json() if self.peq is not None else None,
++                "peq_enabled": self.peq_enabled}
++
++    @classmethod
++    def from_json(cls, raw):
++        def pair(value):
++            if (not isinstance(value, list) or len(value) != 2 or
++                    any(type(v) is not int or not 0 <= v <= 255 for v in value)):
++                raise ValueError("invalid volume")
++            return tuple(value)
++        if not isinstance(raw, dict) or type(raw.get("peq_enabled")) is not bool:
++            raise ValueError("invalid profile")
++        volume = pair(raw.get("volume"))
++        mixer = None if raw.get("mixer") is None else pair(raw["mixer"])
++        peq = None if raw.get("peq") is None else Profile.from_json(raw["peq"])
++        check_tested(volume)
++        if mixer is not None:
++            check_tested(mixer)
++        check_boost(volume, mixer)
++        return cls(volume, mixer, peq, raw["peq_enabled"])
++
++
++class OutputProfileStore:
++    """One file per ALSA card ID; never written in mock mode."""
++    def __init__(self, card, mock=False, path=None):
++        root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
++        if not root.is_absolute():
++            root = Path.home() / ".config"
++        safe_id = "".join(c if c.isascii() and c.isalnum() else "_" for c in card.id)
++        self.path = Path(path) if path is not None else root / "audigy-control" / f"output-profiles-{safe_id}.json"
++        self.card = (card.id, card.name)
++        self.mock = mock
++        self.enabled = False
++        self.snapshots = {}
++
++    def load(self):
++        if self.mock:
++            return self.enabled, dict(self.snapshots)
++        try:
++            if not self.path.exists():
++                return False, {}
++            if self.path.stat().st_size > 128 * 1024:
++                raise ValueError("too large")
++            raw = json.loads(self.path.read_text(encoding="utf-8"))
++            if (raw.get("version") != 1 or raw.get("card") != list(self.card)
++                    or type(raw.get("enabled")) is not bool
++                    or not isinstance(raw.get("profiles"), dict)
++                    or not set(raw["profiles"]).issubset(MODES)):
++                raise ValueError("invalid output profiles")
++            return raw["enabled"], {k: Snapshot.from_json(v) for k, v in raw["profiles"].items()}
++        except (OSError, ValueError, TypeError, AttributeError, MixerError) as exc:
++            raise MixerError(_("Could not read output profiles.")) from exc
++
++    def save(self, enabled, snapshots):
++        if self.mock:
++            self.enabled, self.snapshots = bool(enabled), dict(snapshots)
++            return
++        temp = None
++        try:
++            self.path.parent.mkdir(parents=True, exist_ok=True)
++            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
++                                             prefix=".output-", delete=False) as f:
++                temp = Path(f.name)
++                json.dump({"version": 1, "card": self.card, "enabled": bool(enabled),
++                           "profiles": {k: v.to_json() for k, v in snapshots.items()}}, f,
++                          indent=2, ensure_ascii=False)
++                f.write("\n")
++                f.flush()
++                os.fsync(f.fileno())
++            os.replace(temp, self.path)
++        except OSError as exc:
++            raise MixerError(_("Could not save output profiles.")) from exc
++        finally:
++            if temp is not None:
++                try:
++                    temp.unlink(missing_ok=True)
++                except OSError:
++                    pass
++
++    def set_enabled(self, value):
++        _, snapshots = self.load()
++        self.save(value, snapshots)
++
++
++class ProfiledOutputPolicy(OutputPolicy):
++    def __init__(self, backend, store):
++        super().__init__(backend)
++        self.store = store
++
++    def mode(self):
++        return tuple(bool(self._switch(output).values[0]) for output in OUTPUTS)
++
++    def gain(self):
++        try:
++            return self.read_volume(MIXER_GAIN)
++        except MixerError:
++            return None
++
++    def read_volume(self, output):
++        if output != MIXER_GAIN:
++            return super().read_volume(output)
++        state = self.backend.read(MIXER_GAIN + VOLUME)
++        from .backend import INTEGER
++        if (state.type != INTEGER or len(state.values) != 2 or
++                state.minimum != 0 or state.maximum != 255):
++            raise MixerError(_("Unexpected I2S mixer gain format."))
++        return state
++
++    def set_volume(self, output, values):
++        state = self.read_volume(output)
++        values = validate(state, values)
++        if output in (I2S, MIXER_GAIN):
++            check_tested(values, state.values)
++            other = self.gain() if output == I2S else self.read_volume(I2S)
++            if other is not None:
++                if any(v > old for v, old in zip(values, state.values)):
++                    check_boost(values, other.values)
++        actual = self.backend.write(state.name, values)
++        if actual.values != values:
++            raise MixerError(_("Hardware did not accept the requested value."))
++
++    def capture(self, mode):
++        if mode not in MODES or self.mode() != MODES[mode]:
++            raise MixerError(_("Select this output alone before saving its profile."))
++        output = I2S if mode == "headphones" else SPDIF
++        volume = self.read_volume(output).values
++        gain = self.gain() if output == I2S else None
++        mixer = gain.values if gain else None
++        check_tested(volume)
++        if mixer is not None:
++            check_tested(mixer)
++        check_boost(volume, mixer)
++        try:
++            self.backend.read(MASTER)
++        except MixerError:
++            peq = None
++        else:
++            peq = PeqPolicy(self.backend).read()
++        enabled, snapshots = self.store.load()
++        snapshots[mode] = Snapshot(volume, mixer, peq.profile if peq else None,
++                                   peq.enabled if peq else False)
++        self.store.save(enabled, snapshots)
++
++    def set_enabled(self, output, enabled, exclusive=False):
++        if output not in OUTPUTS:
++            raise MixerError(_("Unknown output"))
++        if enabled and exclusive:
++            return self.set_mode(output == I2S, output == SPDIF)
++        current = list(self.mode())
++        current[OUTPUTS.index(output)] = bool(enabled)
++        return self.set_mode(*current)
++
++    def set_mode(self, i2s, spdif):
++        desired = (bool(i2s), bool(spdif))
++        current = self.mode()
++        if desired == current:
++            return
++        mode = next((name for name, state in MODES.items() if state == desired), None)
++        if mode is None:
++            return super().set_mode(*desired)
++        enabled, snapshots = self.store.load()
++        profile = snapshots.get(mode) if enabled else None
++        if profile is None:
++            return super().set_mode(*desired)
++        output = I2S if i2s else SPDIF
++        volume = self.read_volume(output)
++        validate(volume, profile.volume)
++        check_tested(profile.volume)
++        gain = self.gain() if i2s else None
++        if profile.mixer is not None:
++            if gain is None:
++                raise MixerError(_("Saved I2S gain requires the extended kernel controls."))
++            validate(gain, profile.mixer)
++            check_tested(profile.mixer)
++        target_gain = profile.mixer if profile.mixer is not None else (gain.values if gain else None)
++        check_boost(profile.volume, target_gain)
++        peq_policy = PeqPolicy(self.backend)
++        if profile.peq is not None:
++            state = peq_policy.ready()
++            if profile.peq.requires_shelves and not state.shelves:
++                raise MixerError(_("Low/high shelf filters require kernel patch 0006."))
++        # Preflight the final unmute as well; do not mute a working setup on a locked gate.
++        for target in OUTPUTS:
++            if not self._switch(target).writable:
++                raise MixerError(_("Output switch is locked or read-only."))
++        # Both gates stay muted through the shared PEQ update. Failure intentionally
++        # leaves both muted rather than unmuting partially applied/unknown gain.
++        super().set_mode(False, False)
++        self.backend.write(volume.name, profile.volume)
++        if self.backend.read(volume.name).values != profile.volume:
++            raise MixerError(_("Hardware did not accept the requested value."))
++        if profile.mixer is not None:
++            self.backend.write(gain.name, profile.mixer)
++            if self.backend.read(gain.name).values != profile.mixer:
++                raise MixerError(_("Hardware did not accept the requested value."))
++        if profile.peq is not None:
++            peq_policy.apply(profile.peq, auto=True)
++            peq_policy.set_master(profile.peq_enabled, auto=True)
++        super().set_mode(*desired)
+--- a/audigy_control/tray_model.py
++++ b/audigy_control/tray_model.py
+@@ -58,7 +58,7 @@
+     def separator(id):
+         return Entry(id, {"type": "separator", "visible": True})
+     def volume(id, title, values, writable):
+-        value = " / ".join(f"{n}%" for n in values) if values else "—"
++        value = " / ".join((f"{n}%" if isinstance(n, int) else str(n)) for n in values) if values else "—"
+         return Entry(id, {"label": f"{title} · {value}", "enabled": writable,
+                           "visible": True, "children-display": "submenu"},
+                      (item(id+1, _("Decrease by 5%"), writable),
+--- a/audigy_control/ui.py
++++ b/audigy_control/ui.py
+@@ -11,7 +11,7 @@
+ 
+ from . import APP_ID, __version__
+ from .backend import AlsaBackend, MockBackend, MixerError, BOOLEAN, INTEGER, ENUMERATED
+-from .model import I2S, SPDIF, OUTPUTS, SWITCH, VOLUME, OutputPolicy, percent
++from .model import I2S, SPDIF, OUTPUTS, SWITCH, VOLUME, percent
+ from .card_ui import CardPage
+ from .system_ui import SystemPages
+ from .tray import Tray
+@@ -24,6 +24,8 @@
+ from .choice_ui import dropdown, readable_choice
+ from .tone import PRESETS, PRESET_BY_MENU_ID, TonePolicy
+ from .peq_ui import PeqPanel
++from .output_profiles import (ProfiledOutputPolicy, OutputProfileStore, MIXER_GAIN,
++                              REFERENCE, MODES, volume_label, slider_limit)
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+                         fallback=True).gettext
+@@ -77,7 +79,7 @@
+             row = action_row(name)
+             slider = scale(0, 207)
+             label = Gtk.Label(label="—", xalign=1)
+-            label.set_width_chars(5)
++            label.set_width_chars(7)
+             label.add_css_class("numeric")
+             suffix(row, slider)
+             suffix(row, label)
+@@ -112,12 +114,16 @@
+                 self.link.set_active(False)
+             self.link.set_sensitive(state.writable)
+             for i, slider in enumerate(self.scales):
+-                slider.set_range(state.minimum, state.maximum)
++                slider.set_range(state.minimum, slider_limit(state))
++                slider.clear_marks()
++                if state.maximum > REFERENCE:
++                    slider.add_mark(REFERENCE, Gtk.PositionType.BOTTOM, None)
+                 slider.set_value(state.values[i])
+                 slider.set_sensitive(state.writable)
+-                self.labels[i].set_text(f"{percent(state.values[i], state.minimum, state.maximum)}%")
++                self.labels[i].set_text(volume_label(state.values[i], state.minimum, state.maximum))
+             self.status.set_text(
+-                _("Front stereo pair · raw attenuation, not measured dB")
++                (_("Front stereo pair · +steps above the original ceiling are experimental, not dB.")
++                 if state.maximum > REFERENCE else _("Front stereo pair · raw attenuation, not measured dB"))
+                 if state.writable else _("Hardware volume is locked or read-only"))
+         except MixerError:
+             self.link.set_sensitive(False)
+@@ -145,8 +151,118 @@
+                 values = [value, value]
+             else:
+                 values[index] = value
+-            self.window.backend.write(state.name, values)
++            self.window.policy.set_volume(self.output, values)
+         self.window.perform(change)
++
++class GainPanel:
++    def __init__(self, window, page):
++        self.window = window
++        self.group = Adw.PreferencesGroup(title=_("I2S hardware digital gain"),
++            description=_("P17V mixer stage · 207 is the original reference. Positive steps are not measured dB; the UI limits increases to the tested range. Lower input level before boosting. This is not analog amplifier gain."))
++        page.add(self.group)
++        self.link = Gtk.Switch(active=True)
++        row = action_row(_("Link channels"))
++        suffix(row, self.link)
++        row.set_activatable_widget(self.link)
++        self.group.add(row)
++        self.scales, self.labels = [], []
++        for i, title in enumerate((_("Left"), _("Right"))):
++            row = action_row(title)
++            slider = scale(0, 255)
++            slider.add_mark(REFERENCE, Gtk.PositionType.BOTTOM, None)
++            label = Gtk.Label(xalign=1, width_chars=7)
++            suffix(row, slider)
++            suffix(row, label)
++            self.group.add(row)
++            self.scales.append(slider)
++            self.labels.append(label)
++            slider.connect("value-changed", self.changed, i)
++        self.status = Gtk.Label(xalign=0, wrap=True)
++        self.status.add_css_class("dim-label")
++        self.group.add(self.status)
++        self.refresh()
++
++    def refresh(self):
++        old = self.window.updating
++        self.window.updating = True
++        try:
++            state = self.window.policy.gain()
++            if state is not None and state.values[0] != state.values[1]:
++                self.link.set_active(False)
++            self.link.set_sensitive(bool(state and state.writable))
++            for i, slider in enumerate(self.scales):
++                if state:
++                    slider.set_range(state.minimum, slider_limit(state))
++                    slider.set_value(state.values[i])
++                slider.set_sensitive(bool(state and state.writable))
++                self.labels[i].set_text(volume_label(state.values[i], 0, 255) if state else "—")
++            self.status.set_text(_("Use extra gain in only one I2S stage to reduce clipping risk.")
++                                 if state else _("Extended P17V kernel controls required."))
++        finally:
++            self.window.updating = old
++
++    def changed(self, widget, index):
++        if self.window.updating:
++            return
++        def change():
++            state = self.window.policy.read_volume(MIXER_GAIN)
++            value = round(widget.get_value())
++            values = list(state.values)
++            if self.link.get_active():
++                values = [value, value]
++            else:
++                values[index] = value
++            self.window.policy.set_volume(MIXER_GAIN, values)
++        self.window.perform(change)
++
++
++class OutputProfilesPanel:
++    def __init__(self, window, page):
++        self.window = window
++        group = Adw.PreferencesGroup(title=_("Automatic output profiles"),
++            description=_("Save the current output volume, I2S gain and PEQ for each exclusive mode. Applied on manual switching, including tray and keyboard commands; not on jack insertion or refresh."))
++        page.add(group)
++        row = action_row(_("Apply saved profiles on switching"))
++        self.toggle = Gtk.Switch()
++        suffix(row, self.toggle)
++        row.set_activatable_widget(self.toggle)
++        group.add(row)
++        self.toggle.connect("notify::active", self.changed)
++        self.rows = {}
++        for mode, title in (("headphones", _("Headphones")), ("speakers", _("Speakers"))):
++            row = action_row(title)
++            save = button(_("Save current"), lambda *_args, key=mode: self.capture(key))
++            suffix(row, save)
++            group.add(row)
++            self.rows[mode] = (row, save)
++        self.refresh()
++
++    def refresh(self):
++        old = self.window.updating
++        self.window.updating = True
++        try:
++            enabled, snapshots = self.window.output_store.load()
++            current = self.window.policy.mode()
++            self.toggle.set_sensitive(True)
++            self.toggle.set_active(enabled)
++            for mode, (row, save) in self.rows.items():
++                row.set_subtitle(_("Saved output profile") if mode in snapshots else _("No saved output profile"))
++                save.set_sensitive(current == MODES[mode])
++        except MixerError:
++            self.toggle.set_sensitive(False)
++            for row, save in self.rows.values():
++                row.set_subtitle(_("Control unavailable"))
++                save.set_sensitive(False)
++        finally:
++            self.window.updating = old
++
++    def changed(self, widget, _param):
++        if not self.window.updating:
++            self.window.perform(lambda: self.window.output_store.set_enabled(widget.get_active()))
++
++    def capture(self, key):
++        self.window.perform(lambda: self.window.policy.capture(key))
++
+ 
+ class GenericPanel:
+     """Expose selected stock ALSA controls only when the hardware has them."""
+@@ -407,7 +523,7 @@
+             self.backend.close()
+         self.backend = None
+         try:
+-            self.backend = MockBackend() if self.args.mock else AlsaBackend(self.args.card)
++            self.backend = MockBackend(extended=True) if self.args.mock else AlsaBackend(self.args.card)
+         except MixerError as error:
+             status = Adw.StatusPage(icon_name="audio-card-symbolic",
+                                     title=_("No Audigy card found"),
+@@ -419,7 +535,8 @@
+             self.system_pages = SystemPages(self, self.stack, self.args.mock)
+             self.stack.set_visible_child_name("devices")
+             return
+-        self.policy = OutputPolicy(self.backend)
++        self.output_store = OutputProfileStore(self.backend.card, mock=self.args.mock)
++        self.policy = ProfiledOutputPolicy(self.backend, self.output_store)
+         self.tone_policy = TonePolicy(self.backend)
+ 
+         device = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+@@ -502,6 +619,8 @@
+                                            _("Headphones / analog output"), "audio-headphones-symbolic"))
+             self.panels.append(OutputPanel(self, outputs, SPDIF,
+                                            _("Optical S/PDIF"), "audio-speakers-symbolic"))
++            self.panels.append(GainPanel(self, outputs))
++            self.panels.append(OutputProfilesPanel(self, outputs))
+         else:
+             group = Adw.PreferencesGroup(title=_("Independent physical outputs"),
+                                          description=_("Install the SB1550 P17V ALSA patch and rescan. Stock mixer controls remain available."))
+@@ -900,7 +1019,7 @@
+                 switches.append(None)
+             try:
+                 vol = window.policy.read_volume(output) if window.backend else None
+-                volumes.append(tuple(percent(v, vol.minimum, vol.maximum) for v in vol.values)
++                volumes.append(tuple(volume_label(v, vol.minimum, vol.maximum) for v in vol.values)
+                                if vol else ())
+                 writable.append(bool(vol and vol.writable))
+             except MixerError:
+@@ -948,9 +1067,13 @@
+                 output = I2S if id < 30 else SPDIF
+                 def change():
+                     control = window.policy.read_volume(output)
+-                    values = stepped_volume(control.values, control.minimum, control.maximum,
+-                                            5 if id in (22, 32) else -5)
+-                    window.backend.write(control.name, values)
++                    limit = min(control.maximum, REFERENCE)
++                    delta = 5 if id in (22, 32) else -5
++                    if delta > 0 and max(control.values) >= limit:
++                        return
++                    values = stepped_volume(control.values, control.minimum,
++                                            max(limit, max(control.values)), delta)
++                    window.policy.set_volume(output, values)
+                 window.perform(change)
+             self.refresh_tray()
+ 
+--- a/meson.build
++++ b/meson.build
+@@ -6,6 +6,7 @@
+   'audigy_control/__main__.py',
+   'audigy_control/backend.py',
+   'audigy_control/model.py',
++  'audigy_control/output_profiles.py',
+   'audigy_control/tone.py',
+   'audigy_control/peq.py',
+   'audigy_control/peq_graph.py',
+--- a/po/POTFILES
++++ b/po/POTFILES
+@@ -8,3 +8,4 @@
+ audigy_control/peq.py
+ audigy_control/peq_ui.py
+ audigy_control/meter.py
++audigy_control/output_profiles.py
+--- a/po/POTFILES.in
++++ b/po/POTFILES.in
+@@ -1,2 +1,3 @@
+ audigy_control/scope_ui.py
+ audigy_control/meter.py
++audigy_control/output_profiles.py
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -848,3 +848,60 @@
+ 
+ msgid "Meter stream ended or unavailable"
+ msgstr "Измервателният поток е приключил или не е наличен"
++
++msgid "Gain above the tested range must be checked manually in ALSA."
++msgstr "Усилване извън проверения диапазон трябва да се изпробва ръчно в ALSA."
++
++msgid "Use extra gain in only one I2S stage to reduce clipping risk."
++msgstr "Използвайте допълнително усилване само в една I2S стъпка, за да намалите риска от изрязване."
++
++msgid "Could not read output profiles."
++msgstr "Неуспешно прочитане на профилите на изходите."
++
++msgid "Could not save output profiles."
++msgstr "Неуспешно запазване на профилите на изходите."
++
++msgid "Unexpected I2S mixer gain format."
++msgstr "Неочакван формат на усилването на I2S миксера."
++
++msgid "Select this output alone before saving its profile."
++msgstr "Изберете само този изход, преди да запазите профила му."
++
++msgid "Saved I2S gain requires the extended kernel controls."
++msgstr "Запазеното I2S усилване изисква разширените контроли на ядрото."
++
++msgid "Output switch is locked or read-only."
++msgstr "Превключвателят на изхода е заключен или само за четене."
++
++msgid "Front stereo pair · +steps above the original ceiling are experimental, not dB."
++msgstr "Предна стереодвойка · положителните стъпки над първоначалната граница са експериментални, не dB."
++
++msgid "I2S hardware digital gain"
++msgstr "Цифрово хардуерно усилване на I2S"
++
++msgid "P17V mixer stage · 207 is the original reference. Positive steps are not measured dB; the UI limits increases to the tested range. Lower input level before boosting. This is not analog amplifier gain."
++msgstr "Стъпка на P17V миксера · 207 е първоначалната референтна стойност. Положителните стъпки не са измерени dB. Интерфейсът ограничава усилването до проверения диапазон. Намалете входното ниво преди усилване. Това не е аналоговият усилвател."
++
++msgid "Extended P17V kernel controls required."
++msgstr "Необходими са разширените P17V контроли в ядрото."
++
++msgid "Automatic output profiles"
++msgstr "Автоматични профили на изходите"
++
++msgid "Save the current output volume, I2S gain and PEQ for each exclusive mode. Applied on manual switching, including tray and keyboard commands; not on jack insertion or refresh."
++msgstr "Запазване на текущата сила на изхода, I2S усилването и PEQ за всеки самостоятелен режим. Прилагат се при ръчно превключване, включително от трея и с клавишни комбинации, не при поставяне на жак или опресняване."
++
++msgid "Apply saved profiles on switching"
++msgstr "Прилагане на запазените профили при превключване"
++
++msgid "Save current"
++msgstr "Запази текущия"
++
++msgid "Saved output profile"
++msgstr "Има запазен профил"
++
++msgid "No saved output profile"
++msgstr "Няма запазен профил"
++
++msgid "Unknown output"
++msgstr "Неизвестен изход"
+--- /dev/null
++++ b/tests/test_output_profiles.py
+@@ -0,0 +1,107 @@
++import tempfile
++import unittest
++from pathlib import Path
++from dataclasses import replace
++
++from audigy_control.backend import MockBackend, MixerError
++from audigy_control.model import I2S, SPDIF, SWITCH, VOLUME
++from audigy_control.output_profiles import (OutputProfileStore, ProfiledOutputPolicy,
++    MIXER_GAIN, Snapshot, volume_label, slider_limit)
++from audigy_control.peq import PeqPolicy, dt990_profile, flat_profile
++
++
++class OutputProfilesTests(unittest.TestCase):
++    def setUp(self):
++        self.backend = MockBackend(extended=True)
++        self.store = OutputProfileStore(self.backend.card, mock=True)
++        self.policy = ProfiledOutputPolicy(self.backend, self.store)
++
++    def test_gain_reference_and_tested_cap(self):
++        self.assertEqual(volume_label(207, 0, 255), "100%")
++        self.assertEqual(volume_label(223, 0, 255), "+16")
++        self.assertEqual(slider_limit(self.policy.read_volume(I2S)), 223)
++        self.policy.set_volume(MIXER_GAIN, (215, 215))
++        with self.assertRaises(MixerError):
++            self.policy.set_volume(I2S, (215, 215))
++        with self.assertRaises(MixerError):
++            self.policy.set_volume(MIXER_GAIN, (224, 224))
++        self.backend.write(MIXER_GAIN + VOLUME, (240, 240))
++        self.assertEqual(slider_limit(self.policy.read_volume(MIXER_GAIN)), 240)
++        self.policy.set_volume(MIXER_GAIN, (230, 230))
++
++    def test_legacy_backend(self):
++        backend = MockBackend()
++        policy = ProfiledOutputPolicy(backend, OutputProfileStore(backend.card, mock=True))
++        self.assertIsNone(policy.gain())
++        policy.set_mode(True, False)
++        policy.capture("headphones")
++        self.assertIsNone(policy.store.load()[1]["headphones"].mixer)
++
++    def test_saved_switch_mutes_and_restores_peq_before_unmute(self):
++        peq = PeqPolicy(self.backend)
++        self.policy.capture("speakers")
++        self.policy.set_mode(True, False)
++        self.policy.set_volume(MIXER_GAIN, (215, 215))
++        self.policy.set_volume(I2S, (190, 191))
++        peq.apply(dt990_profile("new"))
++        peq.set_master(True)
++        self.policy.capture("headphones")
++        self.store.set_enabled(True)
++        self.policy.set_mode(False, True)
++        self.assertFalse(peq.read().enabled)
++        self.backend.write(MIXER_GAIN + VOLUME, (207, 207))
++        self.backend.writes.clear()
++        self.policy.set_output("headphones")
++        self.assertEqual(self.backend.writes[0], (SPDIF + SWITCH, (0,)))
++        self.assertEqual(self.backend.writes[-1], (I2S + SWITCH, (1,)))
++        self.assertEqual(self.backend.read(MIXER_GAIN + VOLUME).values, (215, 215))
++        self.assertEqual(self.backend.read(I2S + VOLUME).values, (190, 191))
++        self.assertEqual(peq.read().profile.bands, dt990_profile("new").bands)
++        self.assertTrue(peq.read().enabled)
++
++    def test_disabled_and_both_preserve_eq(self):
++        self.store.save(False, {"headphones": Snapshot((180, 180), (215, 215), flat_profile(), True)})
++        self.policy.set_mode(True, False)
++        self.assertEqual(self.backend.read(I2S + VOLUME).values, (207, 207))
++        self.store.set_enabled(True)
++        self.backend.writes.clear()
++        self.policy.set_mode(True, True)
++        self.policy.set_mode(False, False)
++        self.assertTrue(all(name.endswith(SWITCH) for name, _ in self.backend.writes))
++
++    def test_apply_failure_leaves_both_muted(self):
++        self.store.save(True, {"headphones": Snapshot((190, 190), (215, 215))})
++        write = self.backend.write
++        def fail(name, values):
++            if name == MIXER_GAIN + VOLUME:
++                raise MixerError("fail")
++            return write(name, values)
++        self.backend.write = fail
++        with self.assertRaises(MixerError):
++            self.policy.set_mode(True, False)
++        self.assertEqual(self.policy.mode(), (False, False))
++
++    def test_preflight_missing_extended_control(self):
++        del self.backend.controls[MIXER_GAIN + VOLUME]
++        self.store.save(True, {"headphones": Snapshot((190, 190), (215, 215))})
++        with self.assertRaises(MixerError):
++            self.policy.set_mode(True, False)
++        self.assertEqual(self.backend.writes, [])
++
++    def test_disk_roundtrip_and_card_binding(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            path = Path(tmp) / "output.json"
++            store = OutputProfileStore(self.backend.card, path=path)
++            snap = Snapshot((188, 189), (210, 211), dt990_profile("new"), True)
++            store.save(True, {"headphones": snap})
++            self.assertEqual(store.load(), (True, {"headphones": snap}))
++            other = replace(self.backend.card, id="Other")
++            with self.assertRaises(MixerError):
++                OutputProfileStore(other, path=path).load()
++
++    def test_save_cannot_use_inactive_or_both(self):
++        with self.assertRaises(MixerError):
++            self.policy.capture("headphones")
++        self.policy.set_mode(True, True)
++        with self.assertRaises(MixerError):
++            self.policy.capture("speakers")
