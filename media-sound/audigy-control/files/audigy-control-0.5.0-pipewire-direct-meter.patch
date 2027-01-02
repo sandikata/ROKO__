@@ -1,0 +1,267 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,10 @@
+ 
+ ## Unreleased — target 0.5.1
+ 
++- Fix direct playback-stream peak metering on pipewire-pulse when it
++  reports PA_INVALID_INDEX instead of a source index. Verify the selected
++  stream and playback sink before normalizing the private meter.
++
+ - Require explicit confirmation before deleting a saved PEQ profile.
+   Cancellation is the default; hardware settings are not changed.
+ 
+diff --git a/VALIDATION.md b/VALIDATION.md
+--- a/VALIDATION.md
++++ b/VALIDATION.md
+@@ -99,3 +99,14 @@
+   the existing GTK4/libadwaita APIs. Live interaction is unverified in this
+   environment. On Gentoo, test cancel/escape, confirmed deletion, duplicate
+   rename, export and reimport, and verify that the DSP remains unchanged.
++
++## Unreleased — direct PipeWire playback-stream meter
++
++- Nine regression tests cover the reported PipeWire 1.6.12 direct-monitor
++  metadata (invalid source index, target.object, stream.capture.sink),
++  private stream gain/mute normalization, invalid target and sink rejection,
++  route changes on readback, and ordinary source monitoring.
++- Full suite under Python 3.13: 164 passed, 5 skipped, 0 failed.
++- Full suite under Python 3.12: 149 passed, 20 skipped, 0 failed.
++- The reproduced metadata comes from a live diagnostic on Gentoo. Actual
++  PCM readings with the patched application still require local verification.
+diff --git a/audigy_control/meter.py b/audigy_control/meter.py
+--- a/audigy_control/meter.py
++++ b/audigy_control/meter.py
+@@ -14,6 +14,7 @@
+                         fallback=True).gettext
+ METER_APP = "Audigy Control meter"
+ METER_TOKEN = "audigy-control.meter-token"
++PA_INVALID_INDEX = "4294967295"
+ SCOPE_RATE = 48000
+ SCOPE_SAMPLES = 960  # last 20 ms of each 50 ms stereo buffer
+ 
+@@ -71,7 +72,7 @@
+     return matches[0] if matches else None
+ 
+ 
+-def normalize_meter(proc, token, media, source, active, runner=subprocess.run):
++def normalize_meter(proc, token, media, source, active, runner=subprocess.run, *, stream=None):
+     """Restore unity and unmute on the private recorder, not on its source.
+ 
+     Return False if cancelled before setup. Never change device/sink volume
+@@ -91,6 +92,46 @@
+                         text=True, timeout=1.5, check=True)
+         return json.loads(result.stdout) if json_output else None
+ 
++    def matches_route(obj, expected):
++        if expected is None or expected == PA_INVALID_INDEX:
++            return False
++        actual = str(obj.get("source"))
++        props = obj.get("properties") or {}
++        if actual == expected:
++            # When PipeWire reports a direct target, do not accept a
++            # different target merely because the source index also matches.
++            target = props.get("target.object")
++            if stream is not None and props.get("client.api") == "pipewire-pulse" and target:
++                return str(target) == str(stream)
++            return True
++        # pipewire-pulse exposes a direct sink-input monitor with
++        # PA_INVALID_INDEX instead of a PulseAudio source index.
++        # This is not a wildcard: accept only the selected playback stream,
++        # with explicit PipeWire direct-monitor properties and the currently
++        # selected playback sink's actual monitor.
++        if (stream is None or actual != PA_INVALID_INDEX or
++                props.get("client.api") != "pipewire-pulse" or
++                str(props.get("target.object")) != str(stream) or
++                str(props.get("stream.capture.sink")).lower() != "true"):
++            return False
++        inputs = pactl("list", "sink-inputs", json_output=True)
++        selected = next((x for x in inputs if str(x.get("index")) == str(stream)), None)
++        if selected is None or selected.get("sink") is None:
++            return False
++        sinks = pactl("list", "sinks", json_output=True)
++        sink = next((x for x in sinks
++                     if str(x.get("index")) == str(selected["sink"])), None)
++        if sink is None:
++            return False
++        # pactl versions can expose the monitor name, index, or both.
++        name = sink.get("monitor_source_name")
++        if name not in (None, "", "(null)", "n/a"):
++            return name == source
++        monitor = str(sink.get("monitor_source"))
++        if monitor not in ("None", "", "(null)", "n/a", PA_INVALID_INDEX):
++            return monitor in (source, expected)
++        return bool(sink.get("name")) and sink["name"] + ".monitor" == source
++
+     deadline = time.monotonic() + 3
+     while running() and time.monotonic() < deadline:
+         outputs = pactl("list", "source-outputs", json_output=True)
+@@ -100,7 +141,7 @@
+             continue
+         sources = pactl("list", "sources", json_output=True)
+         expected = next((str(s["index"]) for s in sources if s.get("name") == source), None)
+-        if expected is None or str(obj.get("source")) != expected:
++        if not matches_route(obj, expected):
+             raise RuntimeError(_("Meter is not connected to the selected source."))
+         ident = int(obj["index"])
+         volume = obj.get("volume") or {}
+@@ -122,7 +163,9 @@
+                 return False
+             outputs = pactl("list", "source-outputs", json_output=True)
+             actual = find_meter_stream(outputs, token, proc.pid, media)
+-            if actual and str(actual.get("source")) == expected:
++            if actual and not matches_route(actual, expected):
++                raise RuntimeError(_("Meter is not connected to the selected source."))
++            if actual:
+                 volume = actual.get("volume") or {}
+                 if (not actual.get("mute") and volume and
+                         all(str(ch.get("value")) == "65536" for ch in volume.values())):
+@@ -172,9 +215,9 @@
+         if stream is not None:
+             cmd.append("--monitor-stream=" + str(int(stream)))
+         threading.Thread(target=self._read,
+-                         args=(cmd, gen, rate, waveform, token, media, source), daemon=True).start()
++                         args=(cmd, gen, rate, waveform, token, media, source, stream), daemon=True).start()
+ 
+-    def _read(self, cmd, gen, rate, waveform, token, media, source):
++    def _read(self, cmd, gen, rate, waveform, token, media, source, stream):
+         proc = None
+         error = ""
+         try:
+@@ -186,7 +229,7 @@
+             def active():
+                 with self.lock:
+                     return gen == self.generation and self.process is proc
+-            if not normalize_meter(proc, token, media, source, active):
++            if not normalize_meter(proc, token, media, source, active, stream=stream):
+                 error = _("Meter stream ended or unavailable")
+                 return
+             while True:
+diff --git a/tests/test_meter_pipewire.py b/tests/test_meter_pipewire.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_meter_pipewire.py
+@@ -0,0 +1,122 @@
++"""Regression for direct PipeWire playback-stream monitoring."""
++import copy
++import json
++import unittest
++from types import SimpleNamespace
++
++from audigy_control.meter import METER_APP, METER_TOKEN, normalize_meter
++
++
++class PipeWireDirectMonitorTests(unittest.TestCase):
++    def setUp(self):
++        self.monitor = "alsa_output.pci-0000_2a_00.0.analog-stereo.monitor"
++        self.source = {"index": 80, "name": self.monitor}
++        self.sink = {"index": 80, "name": self.monitor.removesuffix(".monitor"),
++                     "monitor_source_name": self.monitor}
++        self.input = {"index": 3522, "sink": 80}
++        self.ours = {
++            "index": 11451, "source": 4294967295, "mute": True,
++            "volume": {"front-left": {"value": 0}, "front-right": {"value": 0}},
++            "properties": {
++                "client.api": "pipewire-pulse", "application.name": METER_APP,
++                "media.name": "Peak meter", METER_TOKEN: "abc",
++                "target.object": "3522", "stream.capture.sink": "true",
++            },
++        }
++        self.other = {"index": 47, "source": 82, "mute": True,
++                      "properties": {"media.name": "DeepFilter"}}
++        self.proc = SimpleNamespace(pid=300478, poll=lambda: None)
++        self.calls = []
++        self.after_write = None
++
++    def run_pactl(self, cmd, **kwargs):
++        self.calls.append(cmd)
++        if cmd[-2:] == ["list", "source-outputs"]:
++            return SimpleNamespace(stdout=json.dumps([self.other, self.ours]))
++        if cmd[-2:] == ["list", "sources"]:
++            return SimpleNamespace(stdout=json.dumps([self.source]))
++        if cmd[-2:] == ["list", "sink-inputs"]:
++            return SimpleNamespace(stdout=json.dumps([self.input]))
++        if cmd[-2:] == ["list", "sinks"]:
++            return SimpleNamespace(stdout=json.dumps([self.sink]))
++        if cmd[-3:] == ["set-source-output-volume", "11451", "100%"]:
++            for channel in self.ours["volume"].values():
++                channel["value"] = 65536
++        elif cmd[-3:] == ["set-source-output-mute", "11451", "0"]:
++            self.ours["mute"] = False
++            if self.after_write:
++                self.after_write()
++        else:
++            self.fail(f"unexpected command: {cmd}")
++        return SimpleNamespace(stdout="")
++
++    def normalize(self, stream=3522):
++        return normalize_meter(self.proc, "abc", "Peak meter", self.monitor,
++                               lambda: True, self.run_pactl, stream=stream)
++
++    def test_pipewire_direct_monitor_normalizes_only_our_stream(self):
++        other = copy.deepcopy(self.other)
++        self.assertTrue(self.normalize())
++        self.assertFalse(self.ours["mute"])
++        self.assertEqual(self.other, other)
++        self.assertEqual([x["value"] for x in self.ours["volume"].values()], [65536, 65536])
++        # Already normalized: no writes on the next setup.
++        self.calls.clear()
++        self.assertTrue(self.normalize())
++        self.assertTrue(all("list" in cmd for cmd in self.calls))
++
++    def test_reject_invalid_source_for_device_or_scope(self):
++        with self.assertRaisesRegex(RuntimeError, "not connected"):
++            self.normalize(stream=None)
++        self.assertTrue(all("list" in cmd for cmd in self.calls))
++
++    def test_reject_wrong_or_missing_target_and_non_pipewire_stream(self):
++        original = self.ours["properties"].copy()
++        for key, value in (("target.object", "3523"), ("target.object", None),
++                           ("stream.capture.sink", "false"),
++                           ("client.api", "other")):
++            with self.subTest(key=key, value=value):
++                self.ours["properties"] = dict(original, **{key: value})
++                self.calls.clear()
++                with self.assertRaisesRegex(RuntimeError, "not connected"):
++                    self.normalize()
++                self.assertTrue(all("list" in cmd for cmd in self.calls))
++
++    def test_reject_wrong_actual_source_even_if_target_matches(self):
++        self.ours["source"] = 82
++        with self.assertRaisesRegex(RuntimeError, "not connected"):
++            self.normalize()
++        self.assertTrue(all("list" in cmd for cmd in self.calls))
++
++    def test_reject_missing_stream_or_changed_sink(self):
++        for changed in ({"index": 3523, "sink": 80}, {"index": 3522, "sink": 3428}):
++            self.input = changed
++            self.calls.clear()
++            with self.assertRaisesRegex(RuntimeError, "not connected"):
++                self.normalize()
++            self.assertTrue(all("list" in cmd for cmd in self.calls))
++
++    def test_reject_sink_with_mismatched_monitor(self):
++        self.sink["monitor_source_name"] = "other.monitor"
++        with self.assertRaisesRegex(RuntimeError, "not connected"):
++            self.normalize()
++        self.assertTrue(all("list" in cmd for cmd in self.calls))
++
++    def test_monitor_metadata_variants(self):
++        for metadata in ({"monitor_source": 80}, {"monitor_source": self.monitor}, {}):
++            with self.subTest(metadata=metadata):
++                self.sink = {"index": 80, "name": self.monitor.removesuffix(".monitor"),
++                             **metadata}
++                self.assertTrue(self.normalize())
++
++    def test_detect_route_change_during_readback(self):
++        self.after_write = lambda: self.input.update(sink=3428)
++        with self.assertRaisesRegex(RuntimeError, "not connected"):
++            self.normalize()
++
++    def test_regular_source_path_still_works(self):
++        self.ours["source"] = 80
++        self.assertTrue(self.normalize(stream=None))
++        self.ours["properties"]["target.object"] = "3523"
++        with self.assertRaisesRegex(RuntimeError, "not connected"):
++            self.normalize()

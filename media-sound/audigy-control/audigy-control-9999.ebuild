@@ -1,4 +1,4 @@
-# Copyright 2026 Rosen Aleksandrov
+# Copyright 2026-2027 Rosen Aleksandrov
 # Distributed under the terms of the GNU General Public License v2
 
 EAPI=8
@@ -22,6 +22,7 @@ RDEPEND="
 	${PYTHON_DEPS}
 	$(python_gen_cond_dep '
 		dev-python/pygobject[${PYTHON_USEDEP}]
+		dev-python/pycairo[${PYTHON_USEDEP}]
 	')
 	>=gui-libs/gtk-4.6:4[introspection]
 	>=gui-libs/libadwaita-1.2:1[introspection]
@@ -50,13 +51,13 @@ src_install() {
 	meson_src_install
 	python_optimize
 	docinto kernel
-	dodoc kernel/README.md
+	dodoc kernel/README.md kernel/VALIDATION.md
 }
 
 pkg_postinst() {
 	gnome2_schemas_update
 	xdg_pkg_postinst
-	elog "Independent SB1550 output controls require the matching kernel patches."
+	elog "Independent SB1550 outputs and hardware PEQ require the matching kernel patches."
 	elog "The application does not modify the kernel."
 }
 

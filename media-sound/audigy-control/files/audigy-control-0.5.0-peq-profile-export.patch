@@ -1,0 +1,288 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,9 @@
+ 
+ ## Unreleased — target 0.5.1
+ 
++- Export built-in or saved PEQ profiles as Equalizer APO-compatible
++  ParametricEQ.txt. Preserve band order, ON/OFF and stored preamp; text
++  uses decoded filter parameters and native JSON remains lossless.
+ - Rename saved PEQ profiles without changing their coefficients, preamp or
+   hardware state. Existing names are protected from overwrites.
+ - Import Equalizer APO / AutoEq text profiles through a file chooser or the
+diff --git a/audigy_control/peq.py b/audigy_control/peq.py
+--- a/audigy_control/peq.py
++++ b/audigy_control/peq.py
+@@ -394,6 +394,71 @@
+     return parse_peq_text(text)
+ 
+ 
++def format_peq_text(profile):
++    """Export a validated profile to the importer's ParametricEQ format.
++
++    Decode the quantized coefficients back into parameters. Prefer a
++    readable representation that recreates the exact vector, otherwise
++    use the closest representable candidate. Native JSON is the lossless
++    interchange format; text parameters can differ by quantization.
++    """
++    profile.validate()
++    db = preamp_db(profile.preamp)
++    if not math.isfinite(db) or not MIN_DB <= db <= 0:
++        raise MixerError(_("The saved preamp is not representable in a PEQ text file."))
++    lines = ["# Audigy Control ParametricEQ export",
++             "# Native JSON preserves the exact Q2.30 coefficients.",
++             f"Preamp: {db:.10f} dB"]
++    for index, band in enumerate(profile.bands, 1):
++        try:
++            if not band.editable():
++                raise MixerError(_("Filter is outside the editor range. Apply a profile to reset it."))
++            kind, frequency, gain, q = decode_typed(band.vector)
++            frequency = min(20000, max(20, frequency))
++            gain = min(12, max(-12, gain))
++            q = min(10 if kind == "PK" else 1, max(.1, q))
++            best = None
++            # Ordinary manually entered/AutoEq parameters are often exact
++            # at the first (human-readable) precision. Imported profiles
++            # with more decimal places can use higher precision.
++            for digits in ((2, 1, 2), (2, 2, 3), (4, 4, 4), (8, 8, 8)):
++                values = tuple(f"{value:.{precision}f}" for value, precision in
++                               zip((frequency, gain, q), digits))
++                try:
++                    vector = coefficients(*(float(value) for value in values), kind)
++                except MixerError:
++                    continue
++                delta = max(abs(a - b) for a, b in zip(vector, band.vector))
++                if best is None or delta < best[0]:
++                    best = (delta, values)
++                if delta == 0:
++                    break
++            if best is None:
++                raise MixerError(_("The filter cannot be represented as PEQ text."))
++            f, g, quality = best[1]
++            enabled = "ON" if band.enabled else "OFF"
++            lines.append(f"Filter {index}: {enabled} {kind} Fc {f} Hz Gain {g} dB Q {quality}")
++        except (ValueError, OverflowError, MixerError) as error:
++            raise MixerError(_("PEQ export, band %d: %s") % (index, str(error))) from error
++    text = "\n".join(lines) + "\n"
++    # Never produce a file our own strict parser would reject.
++    parse_peq_text(text)
++    return text
++
++
++def write_peq_text(path, profile):
++    """Write a new text file without overwriting an existing file."""
++    text = format_peq_text(profile)
++    try:
++        # Exclusive create also protects against a race after the chooser.
++        with Path(path).open("x", encoding="utf-8", newline="\n") as f:
++            f.write(text)
++    except FileExistsError as error:
++        raise MixerError(_("The export file already exists. Choose another filename.")) from error
++    except OSError as error:
++        raise MixerError(_("Could not write the PEQ text file.")) from error
++
++
+ def preset(*filters):
+     bands = list(flat_profile().bands)
+     for index, frequency, gain, q in filters:
+diff --git a/audigy_control/peq_ui.py b/audigy_control/peq_ui.py
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -14,7 +14,7 @@
+ from .choice_ui import readable_choice
+ from .peq import (Band, FILTER_TYPES, FREQUENCIES, HEADPHONE_PRESETS,
+                   MIN_DB, PRESETS, PeqPolicy, ProfileStore, matching_profile,
+-                  preamp_db, read_peq_text)
++                  format_peq_text, preamp_db, read_peq_text, write_peq_text)
+ from .peq_graph import draw
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+@@ -160,6 +160,7 @@
+         self.selected = 0
+         self.profile_items = []
+         self.import_chooser = None
++        self.export_chooser = None
+         # At exactly 0 dB the transfer function is flat; a type may be
+         # indistinguishable in hardware. Remember the editor choice only
+         # while its exact read-back vector is unchanged, in this session.
+@@ -289,6 +290,9 @@
+         self.rename_button = Gtk.Button(label=_("Rename profile"))
+         self.rename_button.connect("clicked", self.rename_profile)
+         self.management_buttons.append(self.rename_button)
++        self.export_button = Gtk.Button(label=_("Export profile"))
++        self.export_button.connect("clicked", self.choose_export)
++        self.management_buttons.append(self.export_button)
+         profiles.add(self.management_buttons)
+         save_row = Adw.ActionRow(title=_("Save current PEQ"))
+         self.profile_name = Gtk.Entry(placeholder_text=_("Profile name"), max_length=80)
+@@ -567,6 +571,7 @@
+             if item and self.state and not supported else None)
+         self.delete_button.set_sensitive(bool(item and item[2] is not None))
+         self.rename_button.set_sensitive(bool(item and item[2] is not None))
++        self.export_button.set_sensitive(item is not None)
+ 
+     def apply_profile(self, *_args):
+         item = self.selected_profile()
+@@ -730,6 +735,49 @@
+         update()
+         dialog.present()
+ 
++    def choose_export(self, *_args):
++        if self.export_chooser is not None:
++            self.export_chooser.show()
++            return
++        item = self.selected_profile()
++        if not item:
++            return
++        profile = item[1]
++        try:
++            format_peq_text(profile)  # Reject unrepresentable profiles before the chooser.
++        except MixerError as exc:
++            self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++            return
++        chooser = Gtk.FileChooserNative.new(
++            _("Export PEQ profile"), self.window, Gtk.FileChooserAction.SAVE,
++            _("Export"), _("Cancel"))
++        chooser.set_modal(True)
++        chooser.set_current_name("ParametricEQ.txt")
++        text_filter = Gtk.FileFilter.new()
++        text_filter.set_name(_("PEQ text profiles"))
++        text_filter.add_pattern("*.txt")
++        text_filter.add_pattern("*.TXT")
++        chooser.add_filter(text_filter)
++        self.export_chooser = chooser
++        chooser.connect("response", self.export_chosen, profile)
++        chooser.show()
++
++    def export_chosen(self, chooser, response, profile):
++        file = chooser.get_file() if response == Gtk.ResponseType.ACCEPT else None
++        self.export_chooser = None
++        chooser.destroy()
++        if response != Gtk.ResponseType.ACCEPT or self.window.peq_panel is not self:
++            return
++        path = file.get_path() if file is not None else None
++        try:
++            if path is None:
++                raise MixerError(_("Choose a local PEQ text file."))
++            write_peq_text(path, profile)
++        except MixerError as exc:
++            self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++            return
++        self.window.overlay.add_toast(Adw.Toast.new(_("PEQ profile exported.")))
++
+     def delete_profile(self, *_args):
+         item = self.selected_profile()
+         if not item or item[2] is None:
+diff --git a/docs/peq.md b/docs/peq.md
+--- a/docs/peq.md
++++ b/docs/peq.md
+@@ -82,6 +82,20 @@
+ only; the existing Apply profile action handles hardware compatibility
+ and automatic headroom. It does not import routing, volume or master bypass.
+ 
++## Export a PEQ profile (development / next tag)
++
++Select a built-in or saved profile and click **Export profile**. Choose a
++new filename (the default is `ParametricEQ.txt`). The export uses the stored
++profile rather than the live hardware state. To export your current
++settings, first save them under a name. The file contains Preamp and
++ten ON/OFF filter lines. It can be re-imported or used with compatible
++Equalizer APO / AutoEq-style software. Text parameters are decoded from
++quantized coefficients: tiny rounding differences are possible, and
++native JSON remains the lossless backup format. A muted preamp or filter
++outside the supported text range is rejected rather than silently altered.
++Existing files are not overwritten. Export does not apply the profile or
++change ALSA controls.
++
+ ## Test
+ 
+ ```fish
+diff --git a/po/bg.po b/po/bg.po
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -1004,3 +1004,30 @@
+ 
+ msgid "PEQ profile renamed."
+ msgstr "PEQ профилът е преименуван."
++
++msgid "The saved preamp is not representable in a PEQ text file."
++msgstr "Запазеното предусилване не може да бъде представено в текстов PEQ файл."
++
++msgid "The filter cannot be represented as PEQ text."
++msgstr "Филтърът не може да бъде представен като PEQ текст."
++
++msgid "PEQ export, band %d: %s"
++msgstr "Изнасяне на PEQ, лента %d: %s"
++
++msgid "The export file already exists. Choose another filename."
++msgstr "Файлът за изнасяне вече съществува. Изберете друго име."
++
++msgid "Could not write the PEQ text file."
++msgstr "Текстовият PEQ файл не можа да бъде записан."
++
++msgid "Export profile"
++msgstr "Изнасяне на профил"
++
++msgid "Export PEQ profile"
++msgstr "Изнасяне на PEQ профил"
++
++msgid "Export"
++msgstr "Изнеси"
++
++msgid "PEQ profile exported."
++msgstr "PEQ профилът е изнесен."
+diff --git a/tests/test_peq_profile_management.py b/tests/test_peq_profile_management.py
+--- a/tests/test_peq_profile_management.py
++++ b/tests/test_peq_profile_management.py
+@@ -43,3 +43,50 @@
+                 commit.assert_called_once_with({"second": profile})
+             self.assertEqual(store.load(), {"second": profile})
+             self.assertFalse(path.exists())
++
++
++class ProfileExportTests(unittest.TestCase):
++    def test_all_presets_roundtrip_exactly(self):
++        from audigy_control.peq import PRESETS, HEADPHONE_PRESETS, format_peq_text, parse_peq_text
++        for key, name, profile in PRESETS + HEADPHONE_PRESETS:
++            with self.subTest(key=key):
++                text = format_peq_text(profile)
++                self.assertEqual(parse_peq_text(text), profile)
++
++    def test_nonstandard_precision_keeps_order_state_and_close_vectors(self):
++        from dataclasses import replace
++        from audigy_control.peq import Band, format_peq_text, parse_peq_text, preamp_value
++        p = flat_profile()
++        bands = list(p.bands)
++        bands[0] = Band.from_params(71.12345, 3.14159, .731234, True, "LS")
++        bands[2] = Band.from_params(12731.123, -3.14159, 2.1718, False)
++        p = replace(p, bands=tuple(bands), preamp=preamp_value(-4.123456))
++        decoded = parse_peq_text(format_peq_text(p))
++        self.assertEqual(decoded.preamp, p.preamp)
++        for actual, expected in zip(decoded.bands, p.bands):
++            self.assertEqual(actual.enabled, expected.enabled)
++            self.assertEqual(actual.kind, expected.kind)
++            self.assertLessEqual(max(abs(a-b) for a,b in zip(actual.vector, expected.vector)), 3)
++
++    def test_export_file_is_exclusive_and_importable(self):
++        from audigy_control.peq import read_peq_text, write_peq_text
++        with tempfile.TemporaryDirectory() as d:
++            path = Path(d) / "ParametricEQ.txt"
++            profile = dt990_profile("custom")
++            write_peq_text(path, profile)
++            self.assertEqual(read_peq_text(path), profile)
++            original = path.read_bytes()
++            with self.assertRaises(MixerError):
++                write_peq_text(path, flat_profile())
++            self.assertEqual(path.read_bytes(), original)
++            with self.assertRaises(MixerError):
++                write_peq_text(Path(d) / "missing" / "ParametricEQ.txt", profile)
++
++    def test_muted_preamp_is_not_silently_changed(self):
++        from dataclasses import replace
++        from audigy_control.peq import write_peq_text
++        with tempfile.TemporaryDirectory() as d:
++            path = Path(d) / "ParametricEQ.txt"
++            with self.assertRaises(MixerError):
++                write_peq_text(path, replace(flat_profile(), preamp=-1))
++            self.assertFalse(path.exists())

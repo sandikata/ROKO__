@@ -1,0 +1,98 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,9 @@
+ 
+ ## Unreleased — target 0.5.1
+ 
++- Require explicit confirmation before deleting a saved PEQ profile.
++  Cancellation is the default; hardware settings are not changed.
++
+ - Export built-in or saved PEQ profiles as Equalizer APO-compatible
+   ParametricEQ.txt. Preserve band order, ON/OFF and stored preamp; text
+   uses decoded filter parameters and native JSON remains lossless.
+diff --git a/VALIDATION.md b/VALIDATION.md
+--- a/VALIDATION.md
++++ b/VALIDATION.md
+@@ -86,3 +86,16 @@
+   MessageDialog API, but the live chooser/confirmation and hardware
+   application must still be verified on the user's GTK4/Gentoo installation.
+ - Version stays at 0.5.0 pending local testing; bump to 0.5.1 only when ready.
++
++## Unreleased — PEQ profile management (target 0.5.1)
++
++- Seven added unit tests verify exact rename persistence, duplicate and invalid
++  name rejection, mock isolation, exact export/import round-trips of all
++  built-in profiles, nonstandard decimal precision, exclusive file creation
++  and explicit rejection of a nonrepresentable mute preamp.
++- Full suite under Python 3.13: 155 passed, 5 skipped, 0 failed.
++- Full suite under Python 3.12: 140 passed, 20 skipped, 0 failed.
++- The rename/export dialogs and the destructive deletion confirmation use
++  the existing GTK4/libadwaita APIs. Live interaction is unverified in this
++  environment. On Gentoo, test cancel/escape, confirmed deletion, duplicate
++  rename, export and reimport, and verify that the DSP remains unchanged.
+diff --git a/audigy_control/peq_ui.py b/audigy_control/peq_ui.py
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -782,10 +782,27 @@
+         item = self.selected_profile()
+         if not item or item[2] is None:
+             return
+-        try:
+-            self.store.delete(item[2])
+-        except MixerError as exc:
+-            self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
+-            return
+-        self.reload_profiles()
+-        self.window.overlay.add_toast(Adw.Toast.new(_("PEQ profile deleted.")))
++        name = item[2]
++        dialog = Adw.MessageDialog(
++            transient_for=self.window, modal=True,
++            heading=_("Delete PEQ profile?"),
++            body=_("Delete “%s” from saved profiles? The active hardware settings will not change.") % name)
++        dialog.add_response("cancel", _("Cancel"))
++        dialog.add_response("delete", _("Delete profile"))
++        dialog.set_default_response("cancel")
++        dialog.set_close_response("cancel")
++        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
++
++        def complete(_dialog, response_id):
++            if response_id != "delete" or self.window.peq_panel is not self:
++                return
++            try:
++                self.store.delete(name)
++            except MixerError as exc:
++                self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++                return
++            self.reload_profiles()
++            self.window.overlay.add_toast(Adw.Toast.new(_("PEQ profile deleted.")))
++
++        dialog.connect("response", complete)
++        dialog.present()
+diff --git a/docs/peq.md b/docs/peq.md
+--- a/docs/peq.md
++++ b/docs/peq.md
+@@ -127,3 +127,10 @@
+ stream-restore leaving the meter silent at startup. Switching pages,
+ hiding or closing the window, rescanning or losing the monitor stops capture. No measurement starts automatically. Mock mode
+ shows independent labeled synthetic traces and does not open audio devices.
++
++### Managing saved profiles
++
++Use **Rename profile** to change the selected saved profile name without
++changing its filter data. **Delete profile** asks for confirmation, with
++Cancel as the default. Built-in profiles cannot be renamed or deleted.
++Neither operation applies settings to the DSP.
+diff --git a/po/bg.po b/po/bg.po
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -1031,3 +1031,9 @@
+ 
+ msgid "PEQ profile exported."
+ msgstr "PEQ профилът е изнесен."
++
++msgid "Delete PEQ profile?"
++msgstr "Изтриване на PEQ профил?"
++
++msgid "Delete “%s” from saved profiles? The active hardware settings will not change."
++msgstr "Да се изтрие ли „%s“ от запазените профили? Активните хардуерни настройки няма да се променят."

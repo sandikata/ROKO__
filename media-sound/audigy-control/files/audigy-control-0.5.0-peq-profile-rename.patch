@@ -1,0 +1,196 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,8 @@
+ 
+ ## Unreleased — target 0.5.1
+ 
++- Rename saved PEQ profiles without changing their coefficients, preamp or
++  hardware state. Existing names are protected from overwrites.
+ - Import Equalizer APO / AutoEq text profiles through a file chooser or the
+   headless CLI. Preserve requested preamp, band ordering and enabled states.
+ - Strict validation of PK/LS/HS (including LSC/HSC), decimal commas, UTF-8
+diff --git a/audigy_control/peq.py b/audigy_control/peq.py
+--- a/audigy_control/peq.py
++++ b/audigy_control/peq.py
+@@ -679,6 +679,24 @@
+         current[name] = profile.validate()
+         self.commit(current)
+ 
++    def rename(self, old_name, new_name):
++        """Rename one saved profile, preserving its exact hardware values."""
++        if not isinstance(new_name, str):
++            raise MixerError(_("Enter a profile name (1–80 characters)."))
++        new_name = new_name.strip()
++        if not self.valid_name(new_name):
++            raise MixerError(_("Enter a profile name (1–80 characters)."))
++        current = self.load()
++        if old_name not in current:
++            raise MixerError(_("Profile no longer exists."))
++        if old_name == new_name:
++            return
++        if new_name in current:
++            raise MixerError(_("A profile with this name already exists."))
++        # Rename rather than copy/apply: one atomic config update.
++        current[new_name] = current.pop(old_name)
++        self.commit(current)
++
+     def delete(self, name):
+         current = self.load()
+         if name not in current:
+diff --git a/audigy_control/peq_ui.py b/audigy_control/peq_ui.py
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -284,6 +284,12 @@
+         buttons.append(self.apply_button)
+         buttons.append(self.delete_button)
+         profiles.add(buttons)
++        self.management_buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
++                                          spacing=8, homogeneous=True)
++        self.rename_button = Gtk.Button(label=_("Rename profile"))
++        self.rename_button.connect("clicked", self.rename_profile)
++        self.management_buttons.append(self.rename_button)
++        profiles.add(self.management_buttons)
+         save_row = Adw.ActionRow(title=_("Save current PEQ"))
+         self.profile_name = Gtk.Entry(placeholder_text=_("Profile name"), max_length=80)
+         self.profile_name.set_hexpand(True)
+@@ -560,6 +566,7 @@
+             _("Low/high shelf filters require the updated SB1550 PEQ kernel patch (0003).")
+             if item and self.state and not supported else None)
+         self.delete_button.set_sensitive(bool(item and item[2] is not None))
++        self.rename_button.set_sensitive(bool(item and item[2] is not None))
+ 
+     def apply_profile(self, *_args):
+         item = self.selected_profile()
+@@ -664,6 +671,62 @@
+ 
+         entry.connect("changed", update)
+         dialog.connect("response", complete)
++        update()
++        dialog.present()
++
++    def rename_profile(self, *_args):
++        item = self.selected_profile()
++        if not item or item[2] is None:
++            return
++        old_name = item[2]
++        try:
++            known = self.store.load()
++            if old_name not in known:
++                raise MixerError(_("Profile no longer exists."))
++        except MixerError as exc:
++            self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++            return
++        dialog = Adw.MessageDialog(
++            transient_for=self.window, modal=True,
++            heading=_("Rename profile"),
++            body=_("Renaming changes only the saved name, not the hardware settings."))
++        dialog.add_response("cancel", _("Cancel"))
++        dialog.add_response("rename", _("Rename"))
++        dialog.set_default_response("rename")
++        dialog.set_close_response("cancel")
++        dialog.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
++        entry = Gtk.Entry(placeholder_text=_("Profile name"), max_length=80)
++        entry.set_text(old_name)
++        entry.select_region(0, -1)
++        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++        box.append(entry)
++        hint = label("")
++        hint.add_css_class("dim-label")
++        box.append(hint)
++        dialog.set_extra_child(box)
++
++        def update(*_args):
++            name = entry.get_text().strip()
++            duplicate = name != old_name and name in known
++            valid = self.store.valid_name(name)
++            dialog.set_response_enabled("rename", valid and not duplicate and name != old_name)
++            hint.set_text(_("A profile with this name already exists.") if duplicate else
++                          (_("Enter a profile name (1–80 characters).") if not valid else ""))
++
++        def complete(_dialog, response_id):
++            if response_id != "rename" or self.window.peq_panel is not self:
++                return
++            name = entry.get_text().strip()
++            try:
++                self.store.rename(old_name, name)
++            except MixerError as exc:
++                self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++                return
++            self.reload_profiles(name)
++            self.window.overlay.add_toast(Adw.Toast.new(_("PEQ profile renamed.")))
++
++        entry.connect("changed", update)
++        dialog.connect("response", complete)
+         update()
+         dialog.present()
+ 
+diff --git a/po/bg.po b/po/bg.po
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -992,3 +992,15 @@
+ 
+ msgid "Use PK, LS/LSC or HS/HSC with explicit Fc, Gain and Q."
+ msgstr "Използвайте PK, LS/LSC или HS/HSC с изрично зададени Fc, Gain и Q."
++
++msgid "Rename profile"
++msgstr "Преименуване на профил"
++
++msgid "Renaming changes only the saved name, not the hardware settings."
++msgstr "Преименуването променя само запазеното име, а не хардуерните настройки."
++
++msgid "Rename"
++msgstr "Преименувай"
++
++msgid "PEQ profile renamed."
++msgstr "PEQ профилът е преименуван."
+diff --git a/tests/test_peq_profile_management.py b/tests/test_peq_profile_management.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_peq_profile_management.py
+@@ -0,0 +1,45 @@
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++from audigy_control.backend import MixerError
++from audigy_control.peq import ProfileStore, dt990_profile, flat_profile
++
++
++class ProfileRenameTests(unittest.TestCase):
++    def test_rename_keeps_exact_profile_and_other_profiles(self):
++        with tempfile.TemporaryDirectory() as d:
++            store = ProfileStore(Path(d) / "profiles.json")
++            profile = dt990_profile("custom")
++            store.save("DT990", profile)
++            store.save("Keep", flat_profile())
++            store.rename("DT990", "  DT990 Custom  ")
++            self.assertEqual(ProfileStore(store.path).load(), {
++                "DT990 Custom": profile, "Keep": flat_profile()})
++
++    def test_invalid_missing_and_duplicate_names_keep_config_unchanged(self):
++        with tempfile.TemporaryDirectory() as d:
++            store = ProfileStore(Path(d) / "profiles.json")
++            store.save("one", dt990_profile("old"))
++            store.save("two", flat_profile())
++            original = store.path.read_bytes()
++            for old, new in (("one", "two"), ("missing", "three"), ("one", ""),
++                             ("one", "x" * 81), ("one", "bad\nname"), ("one", None)):
++                with self.subTest(old=old, new=new), self.assertRaises(MixerError):
++                    store.rename(old, new)
++                self.assertEqual(store.path.read_bytes(), original)
++            store.rename("one", "one")
++            self.assertEqual(store.path.read_bytes(), original)
++
++    def test_rename_uses_atomic_commit_and_mock_stays_in_memory(self):
++        with tempfile.TemporaryDirectory() as d:
++            path = Path(d) / "profiles.json"
++            store = ProfileStore(path, enabled=False)
++            profile = dt990_profile("new")
++            store.save("first", profile)
++            with patch.object(store, "commit", wraps=store.commit) as commit:
++                store.rename("first", "second")
++                commit.assert_called_once_with({"second": profile})
++            self.assertEqual(store.load(), {"second": profile})
++            self.assertFalse(path.exists())

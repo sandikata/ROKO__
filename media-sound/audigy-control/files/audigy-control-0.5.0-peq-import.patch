@@ -1,0 +1,775 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,17 @@
+ # Changelog
+ 
++## Unreleased — target 0.5.1
++
++- Import Equalizer APO / AutoEq text profiles through a file chooser or the
++  headless CLI. Preserve requested preamp, band ordering and enabled states.
++- Strict validation of PK/LS/HS (including LSC/HSC), decimal commas, UTF-8
++  and the ten-band hardware limits; never apply or overwrite on import.
++- Import tests include the three supplied DT 990 profiles, duplicate names,
++  error handling and no hardware writes.
++- Document manual JSON profile examples and the planned animated UI tour.
++- Pending: real GTK file chooser and application verification on Gentoo;
++  then version bump and tag.
++
+ ## 0.5.0 — 2027-01-02
+ 
+ ### Hardware
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -17,6 +17,17 @@
+ 
+ ![Applications](docs/screenshots/applications-tab.png)
+ 
++## Next release — 0.5.1 (development)
++
++The next tag is planned after local Gentoo/hardware verification:
++- Import Equalizer APO / AutoEq parametric text profiles from the PEQ tab.
++- Headless `--import-peq` for CLI workflows; no hardware changes on import.
++- Document the native profile file, import limits and sample configuration.
++- Add a short animated interface tour once the recording is available.
++
++See [CHANGELOG.md](CHANGELOG.md) for the development changes and
++[recording guide](docs/recording-demo.md) for the interface tour.
++
+ ## Quick start on Gentoo
+ 
+ Runtime dependencies: Python 3.11+ (Gentoo ebuild), PyGObject (GTK4 introspection),
+@@ -403,3 +414,97 @@
+ patch filenames. Drivers with only the old ten-band PK controls continue to
+ support peak filters. Other cards or older drivers show an unavailable page
+ and can still use the stock tone controls. See [PEQ usage](docs/peq.md).
++
++### Import a text PEQ profile (development / next tag)
++
++In **Equalizer → PEQ presets and profiles**, select **Import PEQ**, choose a
++local Equalizer APO / AutoEq ParametricEQ file and confirm a profile name.
++The original file is not modified. The new profile appears in the saved
++profile list; only **Apply profile** changes the hardware. The global PEQ
++switch is preserved. Automatic headroom still applies at the application
++step, not at import. On an older PK-only driver, a saved LS/HS profile
++cannot be applied.
++
++A sample file ([docs/peq-import-example.txt](docs/peq-import-example.txt)):
++
++```text
++Preamp: -4.7 dB
++Filter 1: ON PK Fc 250 Hz Gain -3 dB Q 1
++Filter 2: ON HS Fc 9000 Hz Gain -3 dB Q 0.7
++```
++
++The importer also accepts decimal commas, PK / LS / HS, LSC / HSC aliases,
++ON / OFF and numbered or unnumbered filters, up to ten bands. Numbered
++filters must be in increasing order; missing bands remain flat and disabled.
++A missing Preamp line means 0 dB. UTF-8 and UTF-8 BOM are supported (64 KiB
++maximum). Only explicit Fc, Gain and Q are accepted. Unsupported Equalizer APO
++directives (e.g. Include, Channel, GraphicEQ), unsupported filter types or
++unrepresentable coefficient values are rejected with a line number, not
++silently discarded. Existing names cannot be overwritten.
++
++From the command line, as your desktop user:
++
++```fish
++audigy-control --import-peq docs/peq-import-example.txt --profile-name "My example PEQ"
++audigy-control --mock --import-peq docs/peq-import-example.txt
++```
++
++The second command validates without persistent writes. If running from
++the source tree, replace `audigy-control` with `python3 -m audigy_control`.
++If the control center is already running, rescan or quit/reopen it to see
++profiles added by the CLI. Mock import inside the GUI stays in memory.
++
++### Native PEQ configuration and manual profiles
++
++Your saved **PEQ** profiles are stored in
++`$XDG_CONFIG_HOME/audigy-control/peq-profiles.json` (normally
++`~/.config/audigy-control/peq-profiles.json`). They are separate from
++the output-mode snapshots. Back up this file and quit the application
++(not just hide it in the tray) before manually editing it.
++
++The JSON uses the existing version-1 format. Each profile contains an integer
++linear preamp value and exactly ten signed Q2.30 coefficient vectors, ordered
++as b0, b1, b2, -a1, -a2. Preamp 2147483647 means 0 dB. The following
++complete example is generated from the two-filter text example above:
++
++```json
++{
++  "version": 1,
++  "profiles": {
++    "My example PEQ": {
++      "preamp": 1250057141,
++      "bands": [
++        {"enabled": true, "coefficients": [1067760857, -2105397868, 1038764871, 2105397868, -1032783904]},
++        {"enabled": true, "coefficients": [868208644, -316980846, 165452343, 595576078, -238514395]},
++        {"enabled": false, "coefficients": [1073741824, -2129772796, 1056316106, 2129772796, -1056316106]},
++        {"enabled": false, "coefficients": [1073741824, -2111786008, 1039175466, 2111786008, -1039175466]},
++        {"enabled": false, "coefficients": [1073741824, -2075029025, 1005739530, 2075029025, -1005739530]},
++        {"enabled": false, "coefficients": [1073741824, -1998672098, 942176737, 1998672098, -942176737]},
++        {"enabled": false, "coefficients": [1073741824, -1836632219, 827679764, 1836632219, -827679764]},
++        {"enabled": false, "coefficients": [1073741824, -1487820315, 644245094, 1487820315, -644245094]},
++        {"enabled": false, "coefficients": [1073741824, -749289816, 424837808, 749289816, -424837808]},
++        {"enabled": false, "coefficients": [1073741824, 749289816, 424837808, -749289816, -424837808]}
++      ]
++    }
++  }
++}
++```
++
++If the file already exists, merge only the new entry into its `profiles`
++object; do not replace the other profiles. Do not edit coefficients by guesswork:
++the importer converts frequency, gain and Q to the correct kernel representation
++and validates them. To add the same profile to the config without the GUI
++and without any ALSA writes, use the application's Python helpers:
++
++```fish
++python3 -c 'from audigy_control.peq import Band, Profile, ProfileStore, flat_profile, preamp_value
++bands = list(flat_profile().bands)
++bands[0] = Band.from_params(250, -3, 1, True, "PK")
++bands[1] = Band.from_params(9000, -3, 0.7, True, "HS")
++ProfileStore().save("My example PEQ", Profile(tuple(bands), preamp_value(-4.7)))'
++```
++
++Choose a different name if it is already saved. Both the import and this
++helper preserve existing valid entries and write the profile file atomically.
++Only the explicitly applied profile changes hardware; use low listening
++levels when testing any new filter or gain configuration.
+diff --git a/VALIDATION.md b/VALIDATION.md
+--- a/VALIDATION.md
++++ b/VALIDATION.md
+@@ -69,3 +69,20 @@
+ - Commit source, create/push tag v0.5.0, then generate the overlay Manifest.
+ - Install the new version without any of the former application patches.
+ - Test the consolidated kernel patches on the next clean kernel build.
++
++## Unreleased — PEQ import (target 0.5.1)
++
++- 11 added import tests: exact coefficient matching against all three
++  user-supplied DT 990 examples; preservation of requested preamp, numbered
++  and unnumbered filters, OFF bands, decimal commas, UTF-8 BOM, malformed
++  and unsupported input, duplicate-name rejection, unchanged existing
++  profiles after errors, CLI import with no ALSA backend construction and
++  mock import with no persistent writes.
++- Full suite under Python 3.13: 148 passed, 5 skipped, 0 failed.
++- Full suite under Python 3.12: 133 passed, 20 skipped, 0 failed.
++- Bulgarian gettext literal coverage: 311/311; README JSON example
++  round-trips exactly to the supplied text example.
++- The GUI uses Gtk.FileChooserNative and the existing libadwaita
++  MessageDialog API, but the live chooser/confirmation and hardware
++  application must still be verified on the user's GTK4/Gentoo installation.
++- Version stays at 0.5.0 pending local testing; bump to 0.5.1 only when ready.
+diff --git a/audigy_control/__main__.py b/audigy_control/__main__.py
+--- a/audigy_control/__main__.py
++++ b/audigy_control/__main__.py
+@@ -1,10 +1,12 @@
+ from __future__ import annotations
+ import argparse
++from pathlib import Path
+ import sys
+ from . import __version__
+ from .backend import Alsa, MockBackend, AlsaBackend, MixerError
+ from .model import OUTPUTS, SWITCH, VOLUME
+ from .output_profiles import ProfiledOutputPolicy, OutputProfileStore
++from .peq import ProfileStore, read_peq_text
+ from .system_audio import PulseBackend, MockPulseBackend, AudioError
+ 
+ def main():
+@@ -25,7 +27,26 @@
+     parser.add_argument("--system-status", action="store_true", help="list audio server devices and streams")
+     parser.add_argument("--status", action="store_true", help="read output controls and exit")
+     parser.add_argument("--smoke-test", action="store_true", help="open UI briefly, then exit (mock only)")
++    parser.add_argument("--import-peq", metavar="FILE", help="import a text PEQ profile without applying it")
++    parser.add_argument("--profile-name", metavar="NAME", help="name for --import-peq (default: file stem)")
+     args = parser.parse_args()
++    if args.profile_name is not None and args.import_peq is None:
++        parser.error("--profile-name requires --import-peq")
++    if args.import_peq is not None:
++        if (args.output or args.list or args.system_status or args.status
++                or args.smoke_test or args.tray or args.show or args.no_tray or args.card):
++            parser.error("--import-peq cannot be combined with hardware, status or UI actions")
++        try:
++            path = Path(args.import_peq)
++            name = args.profile_name if args.profile_name is not None else path.stem
++            store = ProfileStore(enabled=not args.mock)
++            store.save(name, read_peq_text(path))
++            print(f"Validated profile (mock; not saved): {name}" if args.mock else
++                  f"Imported PEQ profile: {name} (not applied)")
++            return 0
++        except MixerError as exc:
++            print(exc, file=sys.stderr)
++            return 1
+     if args.smoke_test and not args.mock:
+         parser.error("--smoke-test requires --mock")
+     if args.output:
+diff --git a/audigy_control/peq.py b/audigy_control/peq.py
+--- a/audigy_control/peq.py
++++ b/audigy_control/peq.py
+@@ -8,6 +8,7 @@
+ import json
+ import math
+ import os
++import re
+ from pathlib import Path
+ import tempfile
+ 
+@@ -305,6 +306,94 @@
+     return Profile(tuple(Band.from_params(f) for f in FREQUENCIES))
+ 
+ 
++
++# Strict subset of Equalizer APO / AutoEq parametric text profiles.
++# Never ignore an unsupported directive or silently truncate a filter.
++IMPORT_MAX_BYTES = 64 * 1024
++_NUMBER = r"[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)"
++_PREAMP_LINE = re.compile(rf"Preamp\s*:\s*({_NUMBER})\s*dB", re.IGNORECASE | re.ASCII)
++_FILTER_LINE = re.compile(
++    r"Filter(?:\s+(\d+))?\s*:\s*(ON|OFF)(?:\s+(.*))?",
++    re.IGNORECASE | re.ASCII)
++_FILTER_PARAMS = re.compile(
++    rf"(PK|LSC?|HSC?)\s+Fc\s+({_NUMBER})\s*Hz\s+Gain\s+"
++    rf"({_NUMBER})\s*dB\s+Q\s+({_NUMBER})",
++    re.IGNORECASE | re.ASCII)
++
++
++def parse_peq_text(text):
++    """Parse a single stereo text profile without reading/writing hardware.
++
++    Explicit numbered bands must be increasing, 1..10. Unnumbered filters
++    occupy the next slot. Missing slots remain flat and disabled.
++    """
++    if not isinstance(text, str) or len(text) > IMPORT_MAX_BYTES:
++        raise MixerError(_("PEQ text file is too large (maximum 64 KiB)."))
++    bands = list(flat_profile().bands)
++    preamp = UNITY
++    saw_preamp = False
++    last = 0
++
++    def number(value):
++        return float(value.replace(",", "."))
++
++    for lineno, raw in enumerate(text.removeprefix("\ufeff").splitlines(), 1):
++        line = raw.split("#", 1)[0].strip()
++        if not line or line.startswith(";"):
++            continue
++        try:
++            match = _PREAMP_LINE.fullmatch(line)
++            if match:
++                if saw_preamp:
++                    raise MixerError(_("Duplicate preamp setting."))
++                preamp = preamp_value(number(match[1]))
++                saw_preamp = True
++                continue
++            match = _FILTER_LINE.fullmatch(line)
++            if not match:
++                raise MixerError(_("Unsupported PEQ directive. Only Preamp and Filter lines are supported."))
++            index = int(match[1]) if match[1] else last + 1
++            if index <= last:
++                raise MixerError(_("Filter numbers must be unique and increasing."))
++            if not 1 <= index <= len(FREQUENCIES):
++                raise MixerError(_("The hardware supports a maximum of ten filter bands."))
++            last = index
++            enabled = match[2].upper() == "ON"
++            params = match[3]
++            if not params and not enabled:
++                continue
++            filt = _FILTER_PARAMS.fullmatch(params or "")
++            if not filt:
++                raise MixerError(_("Use PK, LS/LSC or HS/HSC with explicit Fc, Gain and Q."))
++            kind = {"LSC": "LS", "HSC": "HS"}.get(filt[1].upper(), filt[1].upper())
++            bands[index - 1] = Band.from_params(
++                number(filt[2]), number(filt[3]), number(filt[4]), enabled, kind)
++        except (MixerError, ValueError, OverflowError) as error:
++            raise MixerError(_("PEQ import, line %d: %s") % (lineno, str(error))) from error
++    if not last:
++        raise MixerError(_("No filter lines found in the PEQ profile."))
++    return Profile(tuple(bands), preamp).validate()
++
++
++def read_peq_text(path):
++    """Read only a bounded, local UTF-8/UTF-8 BOM regular file."""
++    path = Path(path)
++    try:
++        if not path.is_file():
++            raise OSError("not a regular file")
++        with path.open("rb") as f:
++            data = f.read(IMPORT_MAX_BYTES + 1)
++    except OSError as error:
++        raise MixerError(_("Could not read the PEQ text file.")) from error
++    if len(data) > IMPORT_MAX_BYTES:
++        raise MixerError(_("PEQ text file is too large (maximum 64 KiB)."))
++    try:
++        text = data.decode("utf-8-sig")
++    except UnicodeError as error:
++        raise MixerError(_("PEQ text file must be encoded as UTF-8.")) from error
++    return parse_peq_text(text)
++
++
+ def preset(*filters):
+     bands = list(flat_profile().bands)
+     for index, frequency, gain, q in filters:
+diff --git a/audigy_control/peq_ui.py b/audigy_control/peq_ui.py
+--- a/audigy_control/peq_ui.py
++++ b/audigy_control/peq_ui.py
+@@ -5,6 +5,7 @@
+ import gettext
+ import math
+ import os
++from pathlib import Path
+ 
+ import gi
+ from gi.repository import Adw, Gtk
+@@ -13,7 +14,7 @@
+ from .choice_ui import readable_choice
+ from .peq import (Band, FILTER_TYPES, FREQUENCIES, HEADPHONE_PRESETS,
+                   MIN_DB, PRESETS, PeqPolicy, ProfileStore, matching_profile,
+-                  preamp_db)
++                  preamp_db, read_peq_text)
+ from .peq_graph import draw
+ 
+ _ = gettext.translation("audigy-control", localedir=os.environ.get("AUDIGY_LOCALEDIR"),
+@@ -158,6 +159,7 @@
+         self.syncing = False
+         self.selected = 0
+         self.profile_items = []
++        self.import_chooser = None
+         # At exactly 0 dB the transfer function is flat; a type may be
+         # indistinguishable in hardware. Remember the editor choice only
+         # while its exact read-back vector is unchanged, in this session.
+@@ -290,6 +292,13 @@
+         save.connect("clicked", self.save_profile)
+         suffix(save_row, save)
+         profiles.add(save_row)
++        import_row = Adw.ActionRow(title=_("Import PEQ"),
++                                   subtitle=_("Equalizer APO / AutoEq text profile"))
++        import_button = Gtk.Button(label=_("Import…"))
++        import_button.connect("clicked", self.choose_import)
++        suffix(import_row, import_button)
++        import_row.set_activatable_widget(import_button)
++        profiles.add(import_row)
+         self.body.append(profiles)
+ 
+         self.reload_profiles()
+@@ -571,6 +580,93 @@
+         self.reload_profiles(name)
+         self.window.overlay.add_toast(Adw.Toast.new(_("PEQ profile saved.")))
+ 
++    def choose_import(self, *_args):
++        if self.import_chooser is not None:
++            self.import_chooser.show()
++            return
++        chooser = Gtk.FileChooserNative.new(
++            _("Import PEQ profile"), self.window, Gtk.FileChooserAction.OPEN,
++            _("Open"), _("Cancel"))
++        chooser.set_modal(True)
++        text_filter = Gtk.FileFilter.new()
++        text_filter.set_name(_("PEQ text profiles"))
++        for pattern in ("*.txt", "*.TXT", "*.peq", "*.PEQ"):
++            text_filter.add_pattern(pattern)
++        chooser.add_filter(text_filter)
++        all_files = Gtk.FileFilter.new()
++        all_files.set_name(_("All files"))
++        all_files.add_pattern("*")
++        chooser.add_filter(all_files)
++        self.import_chooser = chooser
++        chooser.connect("response", self.import_chosen)
++        chooser.show()
++
++    def import_chosen(self, chooser, response):
++        file = chooser.get_file() if response == Gtk.ResponseType.ACCEPT else None
++        self.import_chooser = None
++        chooser.destroy()
++        if response != Gtk.ResponseType.ACCEPT or self.window.peq_panel is not self:
++            return
++        path = file.get_path() if file is not None else None
++        try:
++            if path is None:
++                raise MixerError(_("Choose a local PEQ text file."))
++            profile = read_peq_text(path)
++            known = self.store.load()
++        except MixerError as error:
++            self.window.overlay.add_toast(Adw.Toast.new(str(error)))
++            return
++
++        # A file is saved under a user-confirmed name. Importing never
++        # applies it or writes even a single ALSA control.
++        dialog = Adw.MessageDialog(
++            transient_for=self.window, modal=True,
++            heading=_("Import PEQ profile"),
++            body=(_("Enabled bands: %d / %d · Preamp: %+.1f dB · Suggested preamp: %+.1f dB")
++                  % (sum(b.enabled for b in profile.bands), len(FREQUENCIES),
++                     preamp_db(profile.preamp), profile.recommended_db)
++                  + "\n" + _("Import saves a profile only. Use Apply profile to change the hardware.")))
++        dialog.add_response("cancel", _("Cancel"))
++        dialog.add_response("import", _("Import"))
++        dialog.set_default_response("import")
++        dialog.set_close_response("cancel")
++        dialog.set_response_appearance("import", Adw.ResponseAppearance.SUGGESTED)
++        suggested = "".join(c for c in Path(path).stem if ord(c) >= 32).strip()
++        entry = Gtk.Entry(placeholder_text=_("Profile name"), max_length=80)
++        entry.set_text(suggested[:80])
++        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
++        box.append(entry)
++        hint = label("")
++        hint.add_css_class("dim-label")
++        box.append(hint)
++        dialog.set_extra_child(box)
++
++        def update(*_args):
++            name = entry.get_text().strip()
++            duplicate = name in known
++            valid = self.store.valid_name(name)
++            dialog.set_response_enabled("import", valid and not duplicate)
++            hint.set_text(_("A profile with this name already exists.") if duplicate else
++                          (_("Enter a profile name (1–80 characters).") if not valid else ""))
++
++        def complete(_dialog, response_id):
++            if response_id != "import" or self.window.peq_panel is not self:
++                return
++            name = entry.get_text().strip()
++            try:
++                self.store.save(name, profile)
++            except MixerError as exc:
++                self.window.overlay.add_toast(Adw.Toast.new(str(exc)))
++                return
++            self.reload_profiles(name)
++            self.window.overlay.add_toast(Adw.Toast.new(
++                _("PEQ profile imported. Apply it when ready.")))
++
++        entry.connect("changed", update)
++        dialog.connect("response", complete)
++        update()
++        dialog.present()
++
+     def delete_profile(self, *_args):
+         item = self.selected_profile()
+         if not item or item[2] is None:
+diff --git a/docs/peq-import-example.txt b/docs/peq-import-example.txt
+new file mode 100644
+--- /dev/null
++++ b/docs/peq-import-example.txt
+@@ -0,0 +1,4 @@
++# Example only: two gentle corrections, not a headphone measurement.
++Preamp: -4.7 dB
++Filter 1: ON PK Fc 250 Hz Gain -3 dB Q 1
++Filter 2: ON HS Fc 9000 Hz Gain -3 dB Q 0.7
+diff --git a/docs/peq.md b/docs/peq.md
+--- a/docs/peq.md
++++ b/docs/peq.md
+@@ -75,6 +75,13 @@
+ - Pycairo with the PyGObject foreign-Cairo adapter enables the graph.
+   Without it the manual controls and profiles remain available.
+ 
++## Text profile import (development / next tag)
++
++See [the README](../README.md#import-a-text-peq-profile-development--next-tag)
++and [the import example](peq-import-example.txt). Import stores a profile
++only; the existing Apply profile action handles hardware compatibility
++and automatic headroom. It does not import routing, volume or master bypass.
++
+ ## Test
+ 
+ ```fish
+diff --git a/docs/recording-demo.md b/docs/recording-demo.md
+new file mode 100644
+--- /dev/null
++++ b/docs/recording-demo.md
+@@ -0,0 +1,36 @@
++# Record a silent animated interface tour
++
++For the project's GitLab README, record a short (15–25 second) window/region
++capture, then convert it to an animated GIF. Only record the Audigy Control
++window to avoid exposing personal applications, notifications or audio.
++In GNOME Wayland, press Print Screen, choose video/region capture, select the
++application region and start recording. Stop via the screen recorder indicator.
++Alternatively, run the simulated UI with `audigy-control --mock --show` for
++a reproducible demo without real hardware writes.
++
++Suggested sequence: Card → Outputs → Tone → Equalizer (frequency response,
++manual bands, import) → Mixer → Inputs → Devices → Applications → tray.
++Keep text visible for long enough to read, and do not capture music or voice.
++
++From the repository root, convert your recording (adjust the input filename).
++The following command works in fish or sh; it strips the audio track.
++
++```fish
++mkdir -p docs/screenshots
++ffmpeg -i /path/to/recording.webm -an -t 25 \
++    -filter_complex "fps=10,scale=1200:-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3" \
++    -loop 0 docs/screenshots/audigy-control-demo.gif
++```
++
++Check its size and readability; reduce FPS to 8 or the width to 1000 if
++needed, or trim unused time. Once the actual GIF exists, add this Markdown
++line below the screenshots in README.md:
++
++```markdown
++### Interface overview
++
++![Audigy Control interface tour](docs/screenshots/audigy-control-demo.gif)
++```
++
++Then add the GIF to Git. Do not commit the temporary original screen
++recording, and do not insert a broken GIF link before the file exists.
+diff --git a/po/bg.po b/po/bg.po
+--- a/po/bg.po
++++ b/po/bg.po
+@@ -926,3 +926,69 @@
+ 
+ msgid "DSP master not saved"
+ msgstr "Основният DSP регулатор не е запазен"
++
++msgid "All files"
++msgstr "Всички файлове"
++
++msgid "Choose a local PEQ text file."
++msgstr "Изберете локален текстов PEQ файл."
++
++msgid "Could not read the PEQ text file."
++msgstr "Текстовият PEQ файл не можа да бъде прочетен."
++
++msgid "Duplicate preamp setting."
++msgstr "Повторно зададено предусилване."
++
++msgid "Enabled bands: %d / %d · Preamp: %+.1f dB · Suggested preamp: %+.1f dB"
++msgstr "Включени ленти: %d / %d · предусилване: %+.1f dB · препоръчано предусилване: %+.1f dB"
++
++msgid "Equalizer APO / AutoEq text profile"
++msgstr "Текстов профил на Equalizer APO / AutoEq"
++
++msgid "Filter numbers must be unique and increasing."
++msgstr "Номерата на филтрите трябва да са уникални и във възходящ ред."
++
++msgid "Import"
++msgstr "Внеси"
++
++msgid "Import PEQ"
++msgstr "Внасяне на PEQ"
++
++msgid "Import PEQ profile"
++msgstr "Внасяне на PEQ профил"
++
++msgid "Import saves a profile only. Use Apply profile to change the hardware."
++msgstr "Внасянето само запазва профила. Използвайте „Прилагане на профил“, за да промените хардуера."
++
++msgid "Import…"
++msgstr "Внеси…"
++
++msgid "No filter lines found in the PEQ profile."
++msgstr "В PEQ профила няма редове с филтри."
++
++msgid "Open"
++msgstr "Отвори"
++
++msgid "PEQ import, line %d: %s"
++msgstr "Внасяне на PEQ, ред %d: %s"
++
++msgid "PEQ profile imported. Apply it when ready."
++msgstr "PEQ профилът е внесен. Приложете го, когато сте готови."
++
++msgid "PEQ text file is too large (maximum 64 KiB)."
++msgstr "Текстовият PEQ файл е прекалено голям (най-много 64 KiB)."
++
++msgid "PEQ text file must be encoded as UTF-8."
++msgstr "Текстовият PEQ файл трябва да е кодиран в UTF-8."
++
++msgid "PEQ text profiles"
++msgstr "Текстови PEQ профили"
++
++msgid "The hardware supports a maximum of ten filter bands."
++msgstr "Хардуерът поддържа най-много десет филтърни ленти."
++
++msgid "Unsupported PEQ directive. Only Preamp and Filter lines are supported."
++msgstr "Неподдържана PEQ директива. Поддържат се само редове Preamp и Filter."
++
++msgid "Use PK, LS/LSC or HS/HSC with explicit Fc, Gain and Q."
++msgstr "Използвайте PK, LS/LSC или HS/HSC с изрично зададени Fc, Gain и Q."
+diff --git a/tests/test_peq_import.py b/tests/test_peq_import.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_peq_import.py
+@@ -0,0 +1,181 @@
++"""Text import is a file/profile operation, never a mixer operation."""
++import contextlib
++import io
++import os
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from audigy_control.__main__ import main
++from audigy_control.backend import MixerError
++from audigy_control.peq import (
++    Band, FREQUENCIES, IMPORT_MAX_BYTES, ProfileStore, UNITY,
++    dt990_profile, flat_profile, parse_peq_text, preamp_db, read_peq_text,
++)
++
++
++SIMPLE = """# user example
++Preamp: -4.7 dB
++Filter 1: ON PK Fc 250 Hz Gain -12 dB Q 1
++Filter 2: ON HS Fc 9000 Hz Gain -3 dB Q 0.7
++"""
++
++OLD_PADS = """Preamp: -4,7 dB
++Filter 1: ON LS Fc 105 Hz Gain 5,0 dB Q 0,71
++Filter 2: ON PK Fc 100 Hz Gain -5,2 dB Q 0,4
++Filter 3: ON PK Fc 650 Hz Gain 1,2 dB Q 1,8
++Filter 4: ON PK Fc 1900 Hz Gain -0,6 dB Q 3,0
++Filter 5: ON PK Fc 2600 Hz Gain -0,9 dB Q 5,0
++Filter 6: ON PK Fc 3150 Hz Gain 2,5 dB Q 1,41
++Filter 7: ON PK Fc 3800 Hz Gain -0,9 dB Q 5,0
++Filter 8: ON PK Fc 8400 Hz Gain -2,5 dB Q 6,0
++Filter 9: ON PK Fc 9400 Hz Gain -3,0 dB Q 6,0
++Filter 10: ON HS Fc 9000 Hz Gain -6,0 dB Q 0,71
++"""
++
++NEW_PADS = """Preamp: -5.0 dB
++Filter 1: ON LS Fc 45 Hz Gain 5.0 dB Q 0.7
++Filter 2: ON PK Fc 170 Hz Gain -3.0 dB Q 0.8
++Filter 3: ON PK Fc 700 Hz Gain 3.2 dB Q 1.0
++Filter 4: ON PK Fc 1150 Hz Gain -1.8 dB Q 1.5
++Filter 5: ON PK Fc 2900 Hz Gain -1.6 dB Q 5.0
++Filter 6: ON PK Fc 5850 Hz Gain -6.5 dB Q 3.8
++Filter 7: ON PK Fc 7200 Hz Gain 4.5 dB Q 6.0
++Filter 8: ON PK Fc 8300 Hz Gain -6.0 dB Q 6.0
++Filter 9: ON HS Fc 9000 Hz Gain -7.0 dB Q 0.7
++Filter 10: ON PK Fc 12700 Hz Gain -6.0 dB Q 7.0
++"""
++
++CUSTOM = """Preamp: -4.0 dB
++Filter 1: ON LSC Fc 105 Hz Gain 8.0 dB Q 0.70
++Filter 2: ON PK Fc 541 Hz Gain 3.0 dB Q 0.52
++Filter 3: ON PK Fc 64 Hz Gain -7.4 dB Q 0.38
++Filter 4: ON PK Fc 7731 Hz Gain -2.0 dB Q 1.06
++Filter 5: ON PK Fc 640 Hz Gain 0.5 dB Q 2.47
++Filter 6: ON HSC Fc 10000 Hz Gain -3.0 dB Q 0.70
++Filter 7: ON PK Fc 7136 Hz Gain 1.5 dB Q 2.08
++Filter 8: ON PK Fc 5897 Hz Gain -2.0 dB Q 5.30
++Filter 9: ON PK Fc 4193 Hz Gain 1.0 dB Q 1.51
++Filter 10: ON PK Fc 9436 Hz Gain 4.0 dB Q 3.53
++"""
++
++
++class PeqImportTests(unittest.TestCase):
++    def test_exact_user_profiles(self):
++        for key, text in (("old", OLD_PADS), ("new", NEW_PADS), ("custom", CUSTOM)):
++            with self.subTest(key=key):
++                self.assertEqual(parse_peq_text(text), dt990_profile(key))
++
++    def test_preserves_requested_preamp_without_auto_headroom(self):
++        p = parse_peq_text("Preamp: -2 dB\nFilter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1\n")
++        self.assertAlmostEqual(preamp_db(p.preamp), -2, places=5)
++        self.assertLess(p.recommended_db, -2)
++        self.assertEqual(p.bands[0], Band.from_params(1000, 6, 1, True))
++
++    def test_sparse_unnumbered_and_disabled_filters(self):
++        text = ("; header\nFilter 2: OFF PK Fc 250 Hz Gain -12 dB Q 1\n"
++                "Filter: ON PK Fc 700 Hz Gain +3.2 dB Q 1 # inline\n"
++                "Filter 7: OFF\nFilter: ON HS Fc 9000 Hz Gain -3 dB Q .7\n")
++        p = parse_peq_text(text)
++        self.assertEqual(p.preamp, UNITY)
++        self.assertEqual(len(p.bands), len(FREQUENCIES))
++        self.assertEqual(p.bands[1], Band.from_params(250, -12, 1, False))
++        self.assertEqual(p.bands[2], Band.from_params(700, 3.2, 1, True))
++        self.assertEqual(p.bands[7], Band.from_params(9000, -3, .7, True, "HS"))
++        for i in (0, 3, 4, 5, 6, 8, 9):
++            self.assertEqual(p.bands[i], flat_profile().bands[i])
++
++    def test_duplicates_order_overflow_and_empty_rejected(self):
++        for text in ("", "Preamp: -4 dB", "Filter 0: OFF",
++                     "Filter 11: OFF", "Filter 2: OFF\nFilter 2: OFF",
++                     "Filter 2: OFF\nFilter 1: OFF",
++                     "Preamp: -4 dB\nPreamp: -6 dB\nFilter 1: OFF",
++                     "\n".join(["Filter: OFF"]*11)):
++            with self.subTest(text=text), self.assertRaises(MixerError):
++                parse_peq_text(text)
++
++    def test_invalid_or_unsupported_filters_never_dropped(self):
++        for line in ("Filter 3: ON LP Fc 5000 Hz Gain 0 dB Q .7",
++                     "Filter 3: ON LS Fc 105 Hz Gain 5 dB",
++                     "Filter 3: ON LS Fc 105 Hz Gain 5 dB Q 2",
++                     "Filter 3: ON PK Fc 0 Hz Gain 5 dB Q 1",
++                     "Filter 3: ON PK Fc 1000 Hz Gain 13 dB Q 1",
++                     "Filter 3: ON PK Fc 1000 Hz Gain 2 dB Q 0",
++                     "Filter 3: ON PK Fc 12000 Hz Gain 12 dB Q .1",
++                     "Filter 3: ON PK Fc 1000 Hz Gain NaN dB Q 1",
++                     "Filter 3: OFF HP Fc 1000 Hz Gain 0 dB Q 1",
++                     "Preamp: +1 dB", "Channel: L", "Include: other.txt",
++                     "GraphicEQ: 20 1; 100 0"):
++            with self.subTest(line=line), self.assertRaisesRegex(MixerError, r"line 2:"):
++                parse_peq_text("Filter 1: OFF\n" + line)
++
++    def test_utf8_bom_and_crlf(self):
++        with tempfile.TemporaryDirectory() as d:
++            p = Path(d)/"profile.txt"
++            p.write_bytes(("\ufeff" + SIMPLE.replace("\n", "\r\n")).encode("utf-8"))
++            self.assertEqual(read_peq_text(p), parse_peq_text(SIMPLE))
++
++    def test_invalid_file_and_size(self):
++        with tempfile.TemporaryDirectory() as d:
++            path = Path(d)/"profile.txt"
++            for data in (b"\xff", b" "* (IMPORT_MAX_BYTES+1)):
++                path.write_bytes(data)
++                with self.assertRaises(MixerError):
++                    read_peq_text(path)
++            with self.assertRaises(MixerError):
++                read_peq_text(Path(d))
++            with self.assertRaises(MixerError):
++                read_peq_text(Path(d)/"missing")
++            with self.assertRaises(MixerError):
++                parse_peq_text(" "*(IMPORT_MAX_BYTES+1))
++
++    def test_cli_import_saves_profile_without_opening_alsa(self):
++        with tempfile.TemporaryDirectory() as d:
++            source = Path(d)/"My EQ.txt"
++            source.write_text(SIMPLE)
++            path = Path(d)/"audigy-control/peq-profiles.json"
++            with patch.dict(os.environ, {"XDG_CONFIG_HOME": d}), \
++                    patch.object(sys, "argv", ["audigy-control", "--import-peq", str(source)]), \
++                    patch("audigy_control.__main__.AlsaBackend") as alsa, \
++                    patch("audigy_control.__main__.MockBackend") as mock, \
++                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
++                self.assertEqual(main(), 0)
++                self.assertEqual(ProfileStore(path).load()["My EQ"], parse_peq_text(SIMPLE))
++                old_bytes = path.read_bytes()
++                self.assertEqual(main(), 1)  # duplicate
++                self.assertEqual(path.read_bytes(), old_bytes)
++                alsa.assert_not_called()
++                mock.assert_not_called()
++
++    def test_cli_mock_has_no_persistent_side_effect(self):
++        with tempfile.TemporaryDirectory() as d:
++            source = Path(d)/"example.txt"
++            source.write_text(NEW_PADS)
++            with patch.dict(os.environ, {"XDG_CONFIG_HOME": d}), \
++                    patch.object(sys, "argv", ["audigy-control", "--mock", "--import-peq",
++                                               str(source), "--profile-name", "Custom test"]), \
++                    contextlib.redirect_stdout(io.StringIO()):
++                self.assertEqual(main(), 0)
++            self.assertFalse((Path(d)/"audigy-control").exists())
++
++    def test_cli_rejects_import_mixed_with_hardware_action(self):
++        with patch.object(sys, "argv", ["audigy-control", "--import-peq",
++                                       "example.txt", "--output", "speakers"]), \
++                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
++            main()
++        self.assertEqual(exc.exception.code, 2)
++
++    def test_cli_failed_import_keeps_existing_config(self):
++        with tempfile.TemporaryDirectory() as d:
++            store = ProfileStore(Path(d)/"audigy-control/peq-profiles.json")
++            store.save("Keep", flat_profile())
++            original = store.path.read_bytes()
++            source = Path(d)/"bad.txt"
++            source.write_text("Filter 1: ON PK Fc 250 Hz Gain 20 dB Q 1")
++            with patch.dict(os.environ, {"XDG_CONFIG_HOME": d}), \
++                    patch.object(sys, "argv", ["audigy-control", "--import-peq", str(source)]), \
++                    contextlib.redirect_stderr(io.StringIO()):
++                self.assertEqual(main(), 1)
++            self.assertEqual(store.path.read_bytes(), original)
