@@ -3,13 +3,26 @@
 
 EAPI=8
 
-LLVM_COMPAT=( {18..22} )
+# BENTOO-DIVERGENCE: KEYWORDS - ~amd64 only: a bump past ::gentoo is no longer a mirror, so it follows the overlay baseline (amd64, x86-64-v3).
+# BENTOO-DIVERGENCE: IUSE - llvm_slot_23. The slot is opt-in downstream:
+# above _LLVM_NEWEST_STABLE the eclass will not make it a default, so
+# exposing it costs nothing and gives the newer slot a way in.
+LLVM_COMPAT=( {18..23} )
 LLVM_OPTIONAL=1
 CARGO_OPTIONAL=1
 PYTHON_COMPAT=( python3_{12..15} )
+MESON_MIN_VER="1.7.0"
 
-inherit flag-o-matic linux-info llvm-r2 meson-multilib python-any-r1 toolchain-funcs
+# BENTOO-DIVERGENCE: INHERIT - no toolchain-funcs, which ::gentoo inherits for
+# tc-check-openmp. Nothing here calls a tc-* function at all: get_libdir comes
+# from multilib and get_llvm_prefix from llvm-r2. Inheriting an eclass nothing
+# uses is noise, and _eclasses_ confirms it is genuinely absent rather than
+# arriving by another route.
+inherit flag-o-matic llvm-r2 meson-multilib python-any-r1 linux-info
 
+# Note: ${P}, not ${PF} -- this names the distfile, which does not change
+# across revisions.  With ${PF} the first revbump would look for
+# mesa-26.3.0-pre20260825-r1.tar.gz and miss the Manifest entry.
 MY_P="${P/_/-}"
 
 CRATES="
@@ -34,10 +47,16 @@ if [[ ${PV} == 9999 ]]; then
 	EGIT_REPO_URI="https://gitlab.freedesktop.org/mesa/mesa.git"
 	inherit git-r3
 else
-	SRC_URI="
-		https://archive.mesa3d.org/${MY_P}.tar.xz
-	"
-	KEYWORDS="~alpha ~amd64 ~arm ~arm64 ~hppa ~loong ~mips ~ppc ~ppc64 ~riscv ~s390 ~sparc ~x86 ~x64-solaris"
+	GIT_COMMIT="388fffb96de1abc452a656fc4dea4d5733f412ff"
+	SRC_URI="https://gitlab.freedesktop.org/${PN}/${PN}/-/archive/${GIT_COMMIT}/mesa-${GIT_COMMIT}.tar.gz -> ${MY_P}-${GIT_COMMIT:0:10}.tar.gz"
+	# gitlab.freedesktop.org keeps one archive per commit and returns it whatever
+	# name is asked for, so this file comes back wrong at times (2026-12-27). The
+	# second address holds the one the Manifest describes; `mirror_distfile` in
+	# .autoupdate/packages.toml uploads it on every bump. A bump by hand must
+	# upload it BEFORE anything asks for it: that host remembers a 404 for a year.
+	# The commit is in the name because two snapshots of one day share a version.
+	SRC_URI+=" https://distfiles.obentoo.org/${MY_P}-${GIT_COMMIT:0:10}.tar.gz"
+	KEYWORDS="~amd64"
 fi
 
 # This should be {CARGO_CRATE_URIS//.crate/.tar.gz} to correspond to the wrap files,
@@ -48,7 +67,7 @@ SRC_URI+="
 	!opencl? ( video_cards_nvk? ( ${CARGO_CRATE_URIS} ) )
 "
 
-S="${WORKDIR}/${MY_P}"
+S="${WORKDIR}/${PN}-${GIT_COMMIT}"
 EGIT_CHECKOUT_DIR=${S}
 
 LICENSE="MIT SGI-B-2.0"
@@ -64,11 +83,14 @@ done
 IUSE="${IUSE_VIDEO_CARDS}
 	cpu_flags_x86_sse2 debug +llvm
 	lm-sensors opencl +opengl +proprietary-codecs
-	sysprof test unwind vaapi valgrind vulkan
+	sysprof test unwind vaapi valgrind virtio vulkan
 	wayland +X +zstd"
 RESTRICT="!test? ( test )"
+# BENTOO-DIVERGENCE: REQUIRED_USE - llvm_slot_23 in the ^^ group, the same slot
+# the IUSE tag above adds. One LLVM_COMPAT edit, two divergent axes.
 REQUIRED_USE="
 	llvm? ( ${LLVM_REQUIRED_USE} )
+	virtio? ( || ( video_cards_freedreno video_cards_intel video_cards_panfrost video_cards_radeonsi ) )
 	video_cards_i915? ( llvm )
 	video_cards_lavapipe? ( llvm vulkan )
 	video_cards_radeon? ( x86? ( llvm ) amd64? ( llvm ) )
@@ -138,11 +160,17 @@ RDEPEND="
 	zstd? ( app-arch/zstd:=[${MULTILIB_USEDEP}] )
 "
 
+# meson.build pins venus-protocol with "==", so the version below moves with
+# subprojects/venus-protocol.wrap on every bump.  When they differ, configure
+# stops at "Dependency venus-protocol found: NO"; if ::gentoo does not have the
+# new version yet, package it here instead of bundling the subproject again.
+# directx-headers and wayland-protocols follow meson.build too, not ::gentoo.
 DEPEND="${RDEPEND}
 	sysprof? ( >=dev-util/sysprof-capture-49.0[${MULTILIB_USEDEP}] )
-	video_cards_d3d12? ( >=dev-util/directx-headers-1.619.1[${MULTILIB_USEDEP}] )
+	video_cards_d3d12? ( >=dev-util/directx-headers-1.620.2[${MULTILIB_USEDEP}] )
 	valgrind? ( dev-debug/valgrind )
-	wayland? ( >=dev-libs/wayland-protocols-1.41 )
+	video_cards_virgl? ( vulkan? ( ~media-libs/venus-protocol-1.1.3 ) )
+	wayland? ( >=dev-libs/wayland-protocols-1.50 )
 	X? (
 		x11-libs/libXrandr[${MULTILIB_USEDEP}]
 		x11-base/xorg-proto
@@ -153,15 +181,19 @@ CLC_DEPSTRING="
 	~dev-util/mesa_clc-${PV}[video_cards_asahi?,video_cards_panfrost?]
 	llvm-runtimes/libclc[spirv(-)]
 "
+# BENTOO-DIVERGENCE: BDEPEND - app-alternatives/lex where ::gentoo names
+# sys-devel/flex directly. The virtual is the current spelling and lets a
+# system provide another lex; ::gentoo has it too, it just has not migrated.
+# bindgen starts at 0.72.1: meson.build refuses 0.72.0 as a known-buggy release.
 BDEPEND="
 	${PYTHON_DEPS}
 	opencl? (
-		>=dev-util/bindgen-0.71.1
+		>=dev-util/bindgen-0.72.1
 		${RUST_DEPEND}
 	)
 	>=dev-build/meson-1.7.0
 	app-alternatives/yacc
-	sys-devel/flex
+	app-alternatives/lex
 	virtual/pkgconfig
 	$(python_gen_any_dep "
 		>=dev-python/mako-0.8.0[\${PYTHON_USEDEP}]
@@ -175,8 +207,8 @@ BDEPEND="
 		dev-util/glslang
 		video_cards_imagination? ( ${CLC_DEPSTRING} )
 		video_cards_nvk? (
-			>=dev-util/bindgen-0.71.1
-			>=dev-util/cbindgen-0.26.0
+			>=dev-util/bindgen-0.72.1
+			>=dev-util/cbindgen-0.28.0
 			${RUST_DEPEND}
 			${CLC_DEPSTRING}
 		)
@@ -194,7 +226,7 @@ src_unpack() {
 	if [[ ${PV} == 9999 ]]; then
 		git-r3_src_unpack
 	else
-		unpack ${MY_P}.tar.xz
+		unpack ${MY_P}-${GIT_COMMIT:0:10}.tar.gz
 	fi
 
 	if use opencl || use video_cards_nvk; then
@@ -210,10 +242,6 @@ src_unpack() {
 }
 
 pkg_pretend() {
-	if [[ ${MERGE_TYPE} != binary ]] && use test; then
-		tc-check-openmp
-	fi
-
 	if use vulkan; then
 		if ! use video_cards_asahi &&
 		   ! use video_cards_d3d12 &&
@@ -254,10 +282,6 @@ python_check_deps() {
 }
 
 pkg_setup() {
-	if [[ ${MERGE_TYPE} != binary ]] && use test; then
-		tc-check-openmp
-	fi
-
 	# warning message for bug 459306
 	if use llvm && has_version llvm-core/llvm[!debug=]; then
 		ewarn "Mismatch between debug USE flags in media-libs/mesa and llvm-core/llvm"
@@ -286,6 +310,26 @@ pkg_setup() {
 	fi
 }
 
+# BENTOO-DIVERGENCE: PATCHES - astc-spirv1.2, a build fix for glslang
+# enforcing SPIR-V 1.2 on the ASTC decoder shader; python-close-generated-files,
+# a build fix for Python 3.15; anv-bvh-batch-args-align8, a build fix for
+# glslang checking buffer_reference_align. Drop each when upstream carries it.
+# (util-rust-bindgen-wrapper-include left with _pre20261114: upstream now adds
+# the build root to the wrapper's include_directories itself.)
+PATCHES=(
+	# Build fix: the ASTC decoder shader needs SPIR-V 1.2, which glslang
+	# started enforcing in 2026-08.  Drop when upstream carries it.
+	"${FILESDIR}"/${PN}-astc-spirv1.2.patch
+	# Build fix: gen_perf.py / mali_gen_perf.py never close their output,
+	# and under Python 3.15 intel_perf_metrics.{c,h} come out truncated
+	# with exit 0.  Drop when upstream closes the files itself.
+	"${FILESDIR}"/${PN}-python-close-generated-files.patch
+	# Build fix: glslang 77380f9e (2026-12-15) rejects a buffer_reference_align
+	# below the block's largest scalar; anv_batch_args holds uint64_t members
+	# but was declared with 4.  Drop when upstream carries it.
+	"${FILESDIR}"/${PN}-anv-bvh-batch-args-align8.patch
+)
+
 src_prepare() {
 	default
 	sed -i -e "/^PLATFORM_SYMBOLS/a '__gentoo_check_ldflags__'," \
@@ -302,6 +346,18 @@ multilib_src_configure() {
 	use X && platforms+="x11"
 	use wayland && platforms+=",wayland"
 	emesonargs+=(-Dplatforms=${platforms#,})
+
+	local amd_options
+	use llvm && amd_options+="use-llvm"
+
+	if use virtio; then
+		use video_cards_freedreno && emesonargs+=(-Dfreedreno-kmds=msm,virtio)
+		use video_cards_intel && emesonargs+=(-Dintel-virtio-experimental=true)
+		use video_cards_panfrost && emesonargs+=(-Dpanfrost-virtio=true)
+		use video_cards_radeonsi && amd_options+=",virtio"
+	fi
+
+	emesonargs+=(-Damd-options=${amd_options#,})
 
 	if use video_cards_d3d12 ||
 	   use video_cards_nouveau ||
@@ -413,7 +469,6 @@ multilib_src_configure() {
 		$(meson_feature unwind libunwind)
 		$(meson_feature vulkan display-info)
 		$(meson_feature zstd)
-		$(meson_use llvm amd-use-llvm)
 		$(meson_use sysprof)
 		$(meson_use cpu_flags_x86_sse2 sse2)
 		-Dvalgrind=$(usex valgrind auto disabled)
